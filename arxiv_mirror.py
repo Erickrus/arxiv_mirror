@@ -92,7 +92,7 @@ header = '''
 
 class AbsHandler(tornado.web.RequestHandler):
     def get(self):
-        html_files = list(sorted(glob.glob(os.path.join(abs_dir, "*.html"))))
+        html_files = list(reversed(sorted(glob.glob(os.path.join(abs_dir, "*.html")))))
         self.write(f"<html><body>{header}<ul>")
         for html_file in html_files:
             file_name = os.path.basename(html_file)
