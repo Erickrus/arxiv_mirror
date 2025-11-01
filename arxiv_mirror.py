@@ -52,53 +52,92 @@ class PDFHandler(tornado.web.RequestHandler):
             self.set_header("Content-Type", "application/pdf")
             self.write(f.read())
 
-
-
-
 header = '''
 <link rel="stylesheet" type="text/css" media="screen" href="/static/browse/0.3.4/css/arXiv.css" />
+
 <div class="columns is-vcentered is-hidden-mobile" id="cu-identity" style="">
     <div class="column" id="cu-logo">
         <a href="https://www.cornell.edu/">
             <img src="/static/browse/0.3.4/images/icons/cu/cornell-reduced-white-SMALL.svg" alt="Cornell University">
         </a>
     </div>
+
     <div class="column">
-        <h1 align=center>Arxiv Mirror</h1>
+        <h1 align="center" style="margin:0; display:inline-block; line-height:1.5; color:#fff; font-size:1.2rem;">
+            Arxiv Mirror
+            <a id="sort-toggle" href="#" 
+               style="color:#fff; margin-left:6px; text-decoration:none; font-size:0.8rem;">
+               ▼
+            </a>
+        </h1>
     </div>
+
     <div class="column"></div>
 </div>
 
 <div id="header" class="is-hidden-mobile">
-<a aria-hidden="true" href="{url_path('ignore_me')}"></a>
-  <div class="header-breadcrumbs is-hidden-mobile">
-    <a href="/"><img src="/static/browse/0.3.4/images/arxiv-logo-one-color-white.svg" alt="arxiv logo" style="height:40px;"></a> <span>&gt;</span> Abstracts
-  </div>
-          <div class="search-block level-right">
-    <form class="level-item mini-search" method="GET" action="https://arxiv.org/search">
-      <div class="field has-addons">
-        <div class="control">
-          <input class="input is-small" type="text" name="query" placeholder="Search..." aria-label="Search term or terms">
-          <p class="help"><a href="https://info.arxiv.org/help">Help</a> | <a href="https://arxiv.org/search/advanced">Advanced Search</a></p>
-        </div>
-      </div>
-    </form>
-  </div>
-     </div>
-
-
-
+    <a aria-hidden="true" href="#"></a>
+    <div class="header-breadcrumbs is-hidden-mobile">
+        <a href="/"><img src="/static/browse/0.3.4/images/arxiv-logo-one-color-white.svg" alt="arxiv logo" style="height:40px;"></a> <span>></span> Abstracts
+    </div>
+    <div class="search-block level-right">
+        <form class="level-item mini-search" method="GET" action="https://arxiv.org/search">
+            <div class="field has-addons">
+                <div class="control">
+                    <input class="input is-small" type="text" name="query" placeholder="Search..." aria-label="Search term or terms">
+                    <p class="help"><a href="https://info.arxiv.org/help">Help</a> | <a href="https://arxiv.org/search/advanced">Advanced Search</a></p>
+                </div>
+            </div>
+        </form>
+    </div>
+</div>
 '''
 
 class AbsHandler(tornado.web.RequestHandler):
     def get(self):
-        html_files = list(reversed(sorted(glob.glob(os.path.join(abs_dir, "*.html")))))
-        self.write(f"<html><body>{header}<ul>")
+        # 1. Get current sort mode
+        sort_mode = self.get_argument("sort", "name")
+        if sort_mode not in {"name", "mtime"}:
+            sort_mode = "name"
+
+        # 2. Determine next sort mode (for toggle)
+        next_sort = "mtime" if sort_mode == "name" else "name"
+
+        # 3. Sort files
+        html_files = glob.glob(os.path.join(abs_dir, "*.html"))
+        if sort_mode == "name":
+            html_files = sorted(html_files, key=lambda p: os.path.basename(p).lower())
+            html_files = list(reversed(html_files))
+        else:
+            html_files = sorted(html_files, key=os.path.getmtime, reverse=True)
+
+        # 4. Inject toggle script
+        toggle_js = f'''
+        <script>
+        document.addEventListener("DOMContentLoaded", function() {{
+            const toggle = document.getElementById("sort-toggle");
+            toggle.addEventListener("click", function(e) {{
+                e.preventDefault();
+                const url = new URL(window.location);
+                url.searchParams.set("sort", "{next_sort}");
+                window.location = url;
+            }});
+        }});
+        </script>
+        '''
+
+        # 5. Render
+        self.write(f"<html><head></head><body>{header}")
+        self.write("<ul style='list-style:none; padding-left:20px; margin-top:20px;'>")
         for html_file in html_files:
-            file_name = os.path.basename(html_file)
-            file_path = f"/abs/{file_name}"
-            self.write(f'<li><a href="{file_path}">{file_name.replace(".html","")}</a>{get_title(html_file)}</li>')
-        self.write("</ul></body></html>")
+            fname = os.path.basename(html_file)
+            link = f"/abs/{fname}"
+            title = get_title(html_file)
+            self.write(f'<li><a href="{link}">{fname.replace(".html", "")}</a> {title}</li>')
+        self.write("</ul>")
+        self.write(toggle_js)
+        self.write("</body></html>")
+
 
 def make_app():
     return tornado.web.Application([
