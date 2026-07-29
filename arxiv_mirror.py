@@ -1,3 +1,6 @@
+VERSION = "1.1"
+VERSION_DATE = "2026-07-29"
+
 import os
 import glob
 import json
@@ -52,22 +55,33 @@ class PDFHandler(tornado.web.RequestHandler):
             self.set_header("Content-Type", "application/pdf")
             self.write(f.read())
 
-header = '''
-<link rel="stylesheet" type="text/css" media="screen" href="/static/browse/0.3.4/css/arXiv.css" />
+def get_browse_version():
+    browse_dir = os.path.join(static_dir, "browse")
+    if os.path.isdir(browse_dir):
+        versions = os.listdir(browse_dir)
+        if versions:
+            return versions[0]
+    return "0.3.4"
+
+
+def get_header():
+    v = get_browse_version()
+    return f'''
+<link rel="stylesheet" type="text/css" media="screen" href="/static/browse/{v}/css/arXiv.css" />
 
 <div class="columns is-vcentered is-hidden-mobile" id="cu-identity" style="">
     <div class="column" id="cu-logo">
         <a href="https://www.cornell.edu/">
-            <img src="/static/browse/0.3.4/images/icons/cu/cornell-reduced-white-SMALL.svg" alt="Cornell University">
+            <img src="/static/browse/{v}/images/icons/cu/cornell-reduced-white-SMALL.svg" alt="Cornell University">
         </a>
     </div>
 
     <div class="column">
         <h1 align="center" style="margin:0; display:inline-block; line-height:1.5; color:#fff; font-size:1.2rem;">
             Arxiv Mirror
-            <a id="sort-toggle" href="#" 
+            <a id="sort-toggle" href="#"
                style="color:#fff; margin-left:6px; text-decoration:none; font-size:0.8rem;">
-               ▼
+               &#9660;
             </a>
         </h1>
     </div>
@@ -78,7 +92,7 @@ header = '''
 <div id="header" class="is-hidden-mobile">
     <a aria-hidden="true" href="#"></a>
     <div class="header-breadcrumbs is-hidden-mobile">
-        <a href="/"><img src="/static/browse/0.3.4/images/arxiv-logo-one-color-white.svg" alt="arxiv logo" style="height:40px;"></a> <span>></span> Abstracts
+        <a href="/"><img src="/static/browse/{v}/images/arxiv-logo-one-color-white.svg" alt="arxiv logo" style="height:40px;"></a> <span>></span> Abstracts
     </div>
     <div class="search-block level-right">
         <form class="level-item mini-search" method="GET" action="https://arxiv.org/search">
@@ -92,6 +106,37 @@ header = '''
     </div>
 </div>
 '''
+
+stats_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "visits.json")
+
+
+def load_visits():
+    if not os.path.exists(stats_file):
+        with open(stats_file, "w") as f:
+            f.write("{}")
+    with open(stats_file, "r") as f:
+        return json.loads(f.read())
+
+
+def record_visit(paper_id):
+    visits = load_visits()
+    if paper_id not in visits:
+        visits[paper_id] = []
+    visits[paper_id].append(time.strftime("%Y-%m-%d %H:%M:%S"))
+    with open(stats_file, "w") as f:
+        f.write(json.dumps(visits, indent=2))
+    return len(visits[paper_id])
+
+
+class AbsPageHandler(tornado.web.StaticFileHandler):
+    def prepare(self):
+        path = self.path_args[0] if self.path_args else ""
+        if path.endswith(".html"):
+            paper_id = path.replace(".html", "")
+            count = record_visit(paper_id)
+            print(f"Visited: {paper_id} (count: {count})")
+        super().prepare()
+
 
 class AbsHandler(tornado.web.RequestHandler):
     def get(self):
@@ -127,25 +172,54 @@ class AbsHandler(tornado.web.RequestHandler):
         '''
 
         # 5. Render
-        self.write(f"<html><head></head><body>{header}")
-        self.write("<ul style='list-style:none; padding-left:20px; margin-top:20px;'>")
+        visits = load_visits()
+        counts = {paper_id: len(ts) for paper_id, ts in visits.items()}
+        max_count = max(counts.values()) if counts else 1
+
+        def heat_indicator(count):
+            if count == 0:
+                return '<span style="display:inline-block; width:1.2em; text-align:center;"> </span>'
+            level = count / max_count
+            if level <= 0.25:
+                color = "#4dabf7"
+            elif level <= 0.5:
+                color = "#ffd43b"
+            elif level <= 0.75:
+                color = "#ff922b"
+            else:
+                color = "#f03e3e"
+            bars = "▏▎▍▌▋▊▉█"
+            idx = min(int(level * (len(bars) - 1)), len(bars) - 1)
+            return f'<span style="display:inline-block; width:1.2em; text-align:center; color:{color};">{bars[idx]}</span>'
+
+        self.write(f"<html><head></head><body>{get_header()}")
+        self.write("<ul style='list-style:none; padding-left:20px; margin-top:20px; font-family:monospace;'>")
         for html_file in html_files:
             fname = os.path.basename(html_file)
+            paper_id = fname.replace(".html", "")
             link = f"/abs/{fname}"
             title = get_title(html_file)
-            self.write(f'<li><a href="{link}">{fname.replace(".html", "")}</a> {title}</li>')
+            count = counts.get(paper_id, 0)
+            indicator = heat_indicator(count)
+            self.write(f'<li>{indicator} <a href="{link}">{paper_id}</a> {title}</li>')
         self.write("</ul>")
         self.write(toggle_js)
         self.write("</body></html>")
 
 
+class SilentHandler(tornado.web.RequestHandler):
+    def get(self, *args):
+        self.finish()
+
+
 def make_app():
     return tornado.web.Application([
         (r'/(favicon.ico)', tornado.web.StaticFileHandler, {"path": ""}),
+        (r"/\.well-known/.*", SilentHandler),
         (r"/static/(.*)", tornado.web.StaticFileHandler, {"path": static_dir}),
         (r"/", AbsHandler),
         (r"/abs/", AbsHandler),
-        (r"/abs/(.*)", tornado.web.StaticFileHandler, {"path": abs_dir}),
+        (r"/abs/(.*)", AbsPageHandler, {"path": abs_dir}),
         (r"/pdf/([0-9.]+)", PDFHandler),
     ])
 
@@ -155,8 +229,11 @@ def download(abs_url, abs_filename):
         f.write(x.text)
 
 def sync_abs():
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     filenames = list(sorted(glob.glob(os.path.join(pdf_dir, "*.pdf"))))
-    for filename in tqdm.tqdm(filenames):
+    tasks = []
+    for filename in filenames:
         filename = os.path.basename(filename)
         arxiv_id = filename[:-4]
         v = arxiv_id.find("v")
@@ -165,8 +242,17 @@ def sync_abs():
         abs_url = f"https://arxiv.org/abs/{arxiv_id}"
         abs_filename = os.path.join(abs_dir, f"{arxiv_id}.html")
         if not os.path.exists(abs_filename):
-            download(abs_url, abs_filename)
-            time.sleep(random.randint(1,5))
+            tasks.append((abs_url, abs_filename))
+
+    def _download_one(item):
+        url, path = item
+        download(url, path)
+        time.sleep(random.randint(1, 3))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(_download_one, t) for t in tasks]
+        for _ in tqdm.tqdm(as_completed(futures), total=len(futures)):
+            pass
 
 def download_binary(url, filename):
     if os.path.exists(filename):
@@ -181,49 +267,74 @@ def download_binary(url, filename):
     except requests.exceptions.RequestException as e:
         print(f"Error downloading file: {e}")
 
-def install():
-    os.makedirs("abs", exist_ok = True)
-    os.makedirs("pdf", exist_ok = True)
-    os.makedirs("static", exist_ok = True)
-    os.makedirs("static/browse", exist_ok = True)
-    os.makedirs("static/browse/0.3.4", exist_ok = True)
-    os.makedirs("static/browse/0.3.4/css", exist_ok = True)
-    os.makedirs("static/browse/0.3.4/images", exist_ok = True)
-    os.makedirs("static/browse/0.3.4/images/icons", exist_ok = True)
-    os.makedirs("static/browse/0.3.4/images/icons/cu", exist_ok = True)
-    os.makedirs("static/browse/0.3.4/images/icons/social", exist_ok = True)
-    os.makedirs("static/browse/0.3.4/js", exist_ok = True)
-    os.makedirs("static/base", exist_ok = True)
-    os.makedirs("static/base/1.0.1", exist_ok = True)
-    os.makedirs("static/base/1.0.1/css", exist_ok = True)
-    os.makedirs("static/base/1.0.1/js", exist_ok = True)
+def discover_static_resources(sample_url="https://arxiv.org/abs/2301.00001"):
+    import re
+    response = requests.get(sample_url)
+    response.raise_for_status()
+    html = response.text
+    paths = set()
+    for match in re.findall(r'(?:href|src)=["\'](/static/[^"\'?]+)', html):
+        paths.add(match.lstrip("/"))
+    return sorted(paths)
 
-    download_binary("https://arxiv.org/static/browse/0.3.4/images/icons/favicon-16x16.png", "favicon.ico")
-    download_binary("https://arxiv.org/static/browse/0.3.4/css/tooltip.css", "static/browse/0.3.4/css/tooltip.css")
-    download_binary("https://arxiv.org/static/browse/0.3.4/css/slider.css?v=1.14", "static/browse/0.3.4/css/slider.css")
-    download_binary("https://arxiv.org/static/browse/0.3.4/css/browse_search.css", "static/browse/0.3.4/css/browse_search.css")
-    download_binary("https://arxiv.org/static/browse/0.3.4/css/arXiv.css?v=20240822", "static/browse/0.3.4/css/arXiv.css")
-    download_binary("https://arxiv.org/static/browse/0.3.4/css/arXiv-print.css?v=20200611", "static/browse/0.3.4/css/arXiv-print.css")
-    download_binary("https://arxiv.org/static/browse/0.3.4/images/icons/favicon-16x16.png", "static/browse/0.3.4/images/icons/favicon-16x16.png")
-    download_binary("https://arxiv.org/static/browse/0.3.4/images/icons/cu/cornell-reduced-white-SMALL.svg", "static/browse/0.3.4/images/icons/cu/cornell-reduced-white-SMALL.svg")
-    download_binary("https://arxiv.org/static/browse/0.3.4/images/icons/close-slider.png", "static/browse/0.3.4/images/icons/close-slider.png")
-    download_binary("https://arxiv.org/static/browse/0.3.4/images/icons/social/bibsonomy.png", "static/browse/0.3.4/images/icons/social/bibsonomy.png")
-    download_binary("https://arxiv.org/static/browse/0.3.4/images/icons/social/reddit.png", "static/browse/0.3.4/images/icons/social/reddit.png")
-    download_binary("https://arxiv.org/static/browse/0.3.4/images/icons/site.webmanifest", "static/browse/0.3.4/images/icons/site.webmanifest")
-    download_binary("https://arxiv.org/static/browse/0.3.4/images/icons/smileybones-infinity-large.png", "static/browse/0.3.4/images/icons/smileybones-infinity-large.png")
-    download_binary("https://arxiv.org/static/browse/0.3.4/images/icons/favicon-32x32.png", "static/browse/0.3.4/images/icons/favicon-32x32.png")
-    download_binary("https://arxiv.org/static/browse/0.3.4/images/arxiv-logomark-small-white.svg", "static/browse/0.3.4/images/arxiv-logomark-small-white.svg")
-    download_binary("https://arxiv.org/static/browse/0.3.4/images/arxiv-logo-one-color-white.svg", "static/browse/0.3.4/images/arxiv-logo-one-color-white.svg")
-    download_binary("https://arxiv.org/static/browse/0.3.4/js/toggle-labs.js?20230622", "static/browse/0.3.4/js/toggle-labs.js")
-    download_binary("https://arxiv.org/static/browse/0.3.4/js/cite.js", "static/browse/0.3.4/js/cite.js")
-    download_binary("https://arxiv.org/static/browse/0.3.4/js/donate.js?v=1.11", "static/browse/0.3.4/js/donate.js")
-    download_binary("https://arxiv.org/static/browse/0.3.4/js/mathjaxToggle.min.js", "static/browse/0.3.4/js/mathjaxToggle.min.js")
-    download_binary("https://arxiv.org/static/browse/0.3.4/js/accordion.js", "static/browse/0.3.4/js/accordion.js")
-    download_binary("https://arxiv.org/static/base/1.0.1/css/abs.css", "static/base/1.0.1/css/abs.css")
-    download_binary("https://arxiv.org/static/base/1.0.1/js/member_acknowledgement.js", "static/base/1.0.1/js/member_acknowledgement.js")
+
+def discover_css_resources(css_files):
+    import re
+    extra = set()
+    for css_path in css_files:
+        if not os.path.exists(css_path):
+            continue
+        with open(css_path, "r", encoding="utf-8", errors="ignore") as f:
+            content = f.read()
+        css_dir = os.path.dirname(css_path)
+        for match in re.findall(r'url\(["\']?([^"\')?#]+)', content):
+            if match.startswith("http") or match.startswith("data:"):
+                continue
+            resolved = os.path.normpath(os.path.join(css_dir, match))
+            if resolved.startswith("static/"):
+                extra.add(resolved)
+    return sorted(extra)
+
+
+def install():
+    os.makedirs("abs", exist_ok=True)
+    os.makedirs("pdf", exist_ok=True)
+
+    print("Discovering static resources from arxiv.org...")
+    resources = discover_static_resources()
+    print(f"Found {len(resources)} resources from HTML")
+
+    favicon_path = None
+    for res in resources:
+        local_path = res
+        os.makedirs(os.path.dirname(local_path), exist_ok=True)
+        url = f"https://arxiv.org/{res}"
+        download_binary(url, local_path)
+        if "favicon-16x16.png" in res:
+            favicon_path = local_path
+
+    if favicon_path:
+        download_binary(f"https://arxiv.org/{favicon_path}", "favicon.ico")
+
+    css_files = glob.glob("static/**/*.css", recursive=True)
+    css_resources = discover_css_resources(css_files)
+    if css_resources:
+        print(f"Found {len(css_resources)} resources from CSS (fonts, images)")
+        for res in css_resources:
+            os.makedirs(os.path.dirname(res), exist_ok=True)
+            download_binary(f"https://arxiv.org/{res}", res)
+
+    header_html = get_header()
+    import re
+    for match in re.findall(r'(?:href|src)="(/static/[^"?]+)', header_html):
+        path = match.lstrip("/")
+        if not os.path.exists(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            download_binary(f"https://arxiv.org/{path}", path)
 
 
 if __name__ == "__main__":
+    print(f"arxiv_mirror v{VERSION} ({VERSION_DATE})")
     install()
     sync_abs()
     app = make_app()
