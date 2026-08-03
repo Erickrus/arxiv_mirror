@@ -19,18 +19,44 @@ abs_dir = "abs"
 pdf_dir = "pdf"
 
 
-def get_title(html_file):
+def _load_abs_repo():
     abs_repo = os.path.join(abs_dir, "abs.json")
-    data = {}
     if os.path.exists(abs_repo):
         with open(abs_repo, "r") as f:
             data = json.loads(f.read())
-        if html_file in data:
-            return data[html_file]
-    data[html_file] = _get_title_direct(html_file)
+        # migrate old format: {"file": "title"} -> {"file": {"title": ..., "added": ...}}
+        migrated = False
+        for key, val in list(data.items()):
+            if isinstance(val, str):
+                data[key] = {"title": val, "added": time.strftime("%Y-%m-%d %H:%M:%S")}
+                migrated = True
+        if migrated:
+            _save_abs_repo(data)
+        return data
+    return {}
+
+
+def _save_abs_repo(data):
+    abs_repo = os.path.join(abs_dir, "abs.json")
     with open(abs_repo, "w") as f:
         f.write(json.dumps(data, indent=2, ensure_ascii=False))
-    return data[html_file]
+
+
+def get_title(html_file):
+    data = _load_abs_repo()
+    if html_file in data:
+        return data[html_file]["title"]
+    entry = {"title": _get_title_direct(html_file), "added": time.strftime("%Y-%m-%d %H:%M:%S")}
+    data[html_file] = entry
+    _save_abs_repo(data)
+    return entry["title"]
+
+
+def get_added_time(html_file):
+    data = _load_abs_repo()
+    if html_file in data:
+        return data[html_file].get("added", "2000-01-01 00:00:00")
+    return "2000-01-01 00:00:00"
 
 def _get_title_direct(html_file):
     with open(html_file, 'r', encoding='utf-8') as file:
@@ -154,7 +180,7 @@ class AbsHandler(tornado.web.RequestHandler):
             html_files = sorted(html_files, key=lambda p: os.path.basename(p).lower())
             html_files = list(reversed(html_files))
         else:
-            html_files = sorted(html_files, key=os.path.getmtime, reverse=True)
+            html_files = sorted(html_files, key=get_added_time, reverse=True)
 
         # 4. Inject toggle script
         toggle_js = f'''
@@ -333,10 +359,21 @@ def install():
             download_binary(f"https://arxiv.org/{path}", path)
 
 
+def is_online():
+    try:
+        requests.head("https://arxiv.org", timeout=5)
+        return True
+    except Exception:
+        return False
+
+
 if __name__ == "__main__":
     print(f"arxiv_mirror v{VERSION} ({VERSION_DATE})")
-    install()
-    sync_abs()
+    if is_online():
+        install()
+        sync_abs()
+    else:
+        print("Cannot reach arxiv.org, running in offline mode.")
     app = make_app()
     app.listen(9000)
     print("arxiv.org mirror is running: http://localhost:9000")
