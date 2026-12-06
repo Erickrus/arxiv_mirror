@@ -394,6 +394,56 @@ class ChatHistoryHandler(tornado.web.RequestHandler):
         self.finish(json.dumps({"ok": ok}))
 
 
+def _markdown_export(paper_id, title, messages):
+    lines = [f"# {title or paper_id}", "",
+             f"**Paper ID:** `{paper_id}`", ""]
+    for m in messages:
+        role = m.get("role", "user")
+        text = (m.get("text") or "").strip()
+        lines.append("## User" if role == "user" else "## Assistant")
+        lines.append("")
+        thought = (m.get("thought") or "").strip()
+        if thought:
+            lines.append("<details><summary>Thinking</summary>")
+            lines.append("")
+            lines.append(thought)
+            lines.append("")
+            lines.append("</details>")
+            lines.append("")
+        tools = m.get("tools") or []
+        if tools:
+            lines.append("<details><summary>Tools</summary>")
+            lines.append("")
+            for t in tools:
+                name = t.get("title") or t.get("kind") or "tool"
+                status = t.get("status") or ""
+                lines.append(f"- **{name}** ({status})")
+            lines.append("")
+            lines.append("</details>")
+            lines.append("")
+        if text:
+            lines.append(text)
+            lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+class ChatExportHandler(tornado.web.RequestHandler):
+    def get(self, paper_id):
+        chat = chat_mgr.get_loaded(paper_id)
+        title = ""
+        abs_file = os.path.join(abs_dir, f"{paper_id}.html")
+        if os.path.exists(abs_file):
+            try:
+                title = get_title(abs_file)
+            except Exception:
+                title = ""
+        md = _markdown_export(paper_id, title, chat.messages)
+        self.set_header("Content-Type", "text/markdown; charset=utf-8")
+        self.set_header("Content-Disposition",
+                        f'attachment; filename="{paper_id}-chat.md"')
+        self.finish(md)
+
+
 class ChatSessionHandler(tornado.web.RequestHandler):
     def delete(self, paper_id):
         chat_mgr.clear_session(paper_id)
@@ -464,8 +514,9 @@ class ChatIndexHandler(tornado.web.RequestHandler):
         self.set_header("Content-Type", "text/html; charset=utf-8")
         self.write("<html><head><meta charset='utf-8'><title>Chats</title>"
                    "<style>body{font-family:-apple-system,sans-serif;max-width:720px;"
-                   "margin:40px auto;padding:0 16px;}a{color:#b31b1b;}"
-                   "li{margin:8px 0;font-family:monospace;}</style></head><body>")
+                   "margin:40px auto;padding:0 16px;color:#1a1a1a;}"
+                   "a{color:#b31b1b;}.t{font-weight:600;text-decoration:none;}"
+                   "li{margin:16px 0;}.sub{color:#888;font-size:13px;}</style></head><body>")
         self.write("<h2>&#128172; Paper chats</h2>")
         if not chats:
             self.write("<p>No chats yet. Open a paper and start chatting.</p>")
@@ -473,9 +524,17 @@ class ChatIndexHandler(tornado.web.RequestHandler):
             self.write("<ul style='list-style:none;padding:0;'>")
             for c in chats:
                 pid = c["paper_id"]
-                self.write(f"<li>&#128172; <a href='/chat/{pid}'>{pid}</a> "
-                           f"<span style='color:#888'>({c['count']} messages)</span> "
-                           f"&middot; <a href='/abs/{pid}.html' style='color:#555'>abstract</a></li>")
+                title = ""
+                abs_file = os.path.join(abs_dir, f"{pid}.html")
+                if os.path.exists(abs_file):
+                    try:
+                        title = get_title(abs_file)
+                    except Exception:
+                        title = ""
+                title = tornado.escape.xhtml_escape(title or pid)
+                self.write(f"<li>&#128172; <a class='t' href='/chat/{pid}'>{title}</a>"
+                           f"<div class='sub'>{pid} &middot; {c['count']} messages &middot; "
+                           f"<a href='/abs/{pid}.html'>abstract</a></div></li>")
             self.write("</ul>")
         self.write("</body></html>")
 
@@ -495,6 +554,7 @@ def make_app():
         (r"/chat/([^/]+)/message", ChatMessageHandler),
         (r"/chat/([^/]+)/stream", ChatStreamHandler),
         (r"/chat/([^/]+)/history", ChatHistoryHandler),
+        (r"/chat/([^/]+)/export", ChatExportHandler),
         (r"/chat/([^/]+)/session", ChatSessionHandler),
         (r"/chat/([^/]+)", ChatPageHandler),
         (r"/abs/(.*)", AbsPageHandler),
