@@ -92,7 +92,8 @@ class PDFHandler(tornado.web.RequestHandler):
 def get_browse_version():
     browse_dir = os.path.join(static_dir, "browse")
     if os.path.isdir(browse_dir):
-        versions = os.listdir(browse_dir)
+        versions = [d for d in os.listdir(browse_dir)
+                    if not d.startswith(".") and os.path.isdir(os.path.join(browse_dir, d))]
         if versions:
             return versions[0]
     return "0.3.4"
