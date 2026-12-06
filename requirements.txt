@@ -1,0 +1,8 @@
+# Install into python3.12 (the server runtime; default python3 is 3.14 w/o tornado):
+#   python3.12 -m pip install -r requirements.txt
+tornado
+requests
+beautifulsoup4
+tqdm
+pymupdf4llm==2.2
+openai

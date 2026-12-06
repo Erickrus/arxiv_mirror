@@ -1,7 +1,8 @@
-VERSION = "1.1"
-VERSION_DATE = "2026-07-29"
+VERSION = "2.0"
+VERSION_DATE = "2026-12-06"
 
 import os
+import sys
 import glob
 import json
 import random
@@ -17,6 +18,13 @@ from bs4 import BeautifulSoup
 static_dir = "static"
 abs_dir = "abs"
 pdf_dir = "pdf"
+
+# ── Paper chat (opencode-backed) ──
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "chat"))
+import chat_manager  # noqa: E402
+
+CHAT_UI_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chat", "ui.html")
+chat_mgr = chat_manager.ChatManager()
 
 
 def _load_abs_repo():
@@ -154,14 +162,74 @@ def record_visit(paper_id):
     return len(visits[paper_id])
 
 
-class AbsPageHandler(tornado.web.StaticFileHandler):
-    def prepare(self):
-        path = self.path_args[0] if self.path_args else ""
-        if path.endswith(".html"):
-            paper_id = path.replace(".html", "")
-            count = record_visit(paper_id)
-            print(f"Visited: {paper_id} (count: {count})")
-        super().prepare()
+CHAT_ICON_SNIPPET = '''
+<a href="/chat/{paper_id}" id="paper-chat-fab" title="Chat with this paper"
+   style="position:fixed; right:22px; bottom:22px; z-index:9999;
+          width:56px; height:56px; border-radius:50%; background:#b31b1b;
+          color:#fff; display:flex; align-items:center; justify-content:center;
+          box-shadow:0 3px 12px rgba(0,0,0,.3); text-decoration:none; font-size:26px;">
+  &#128172;
+</a>
+<a href="/chat/{paper_id}" class="abs-button"
+   style="display:inline-block; margin:8px 0; background:#b31b1b; color:#fff;
+          border-radius:6px; padding:6px 12px; text-decoration:none; font-size:14px;">
+  &#128172; Chat with this paper
+</a>
+'''
+
+
+class AbsPageHandler(tornado.web.RequestHandler):
+    """Serves a mirrored abstract page, recording the visit and injecting a chat
+    icon at serve time. The on-disk HTML is never modified."""
+
+    def get(self, path):
+        if not path.endswith(".html"):
+            # non-HTML asset under /abs/ (rare) — serve raw bytes
+            full = os.path.join(abs_dir, path)
+            if not os.path.isfile(full):
+                self.set_status(404)
+                self.finish("Not found")
+                return
+            with open(full, "rb") as f:
+                self.finish(f.read())
+            return
+
+        paper_id = os.path.basename(path).replace(".html", "")
+        full = os.path.join(abs_dir, path)
+        if not os.path.isfile(full):
+            self.set_status(404)
+            self.finish("Not found")
+            return
+
+        count = record_visit(paper_id)
+        print(f"Visited: {paper_id} (count: {count})")
+
+        with open(full, "r", encoding="utf-8") as f:
+            html = f.read()
+        snippet = CHAT_ICON_SNIPPET.format(paper_id=paper_id)
+        # inject right after the title if present, else before </body>
+        marker = '<h1 class="title'
+        idx = html.find(marker)
+        if idx != -1:
+            end = html.find("</h1>", idx)
+            if end != -1:
+                insert_at = end + len("</h1>")
+                html = html[:insert_at] + snippet + html[insert_at:]
+            else:
+                html = _inject_before_body(html, snippet)
+        else:
+            html = _inject_before_body(html, snippet)
+
+        self.set_header("Content-Type", "text/html; charset=utf-8")
+        self.finish(html)
+
+
+def _inject_before_body(html, snippet):
+    lower = html.lower()
+    pos = lower.rfind("</body>")
+    if pos == -1:
+        return html + snippet
+    return html[:pos] + snippet + html[pos:]
 
 
 class AbsHandler(tornado.web.RequestHandler):
@@ -218,8 +286,17 @@ class AbsHandler(tornado.web.RequestHandler):
             idx = min(int(level * (len(bars) - 1)), len(bars) - 1)
             return f'<span style="display:inline-block; width:1.2em; text-align:center; color:{color};">{bars[idx]}</span>'
 
-        self.write(f"<html><head></head><body>{get_header()}")
-        self.write("<ul style='list-style:none; padding-left:20px; margin-top:20px; font-family:monospace;'>")
+        row_css = '''
+        <style>
+          #paper-list li { position:relative; padding:1px 0; }
+          #paper-list a.row-chat { opacity:0; transition:opacity .12s;
+            text-decoration:none; margin-left:6px; }
+          #paper-list li:hover a.row-chat { opacity:1; }
+          #paper-list a.row-chat:hover { transform:scale(1.15); display:inline-block; }
+        </style>
+        '''
+        self.write(f"<html><head>{row_css}</head><body>{get_header()}")
+        self.write("<ul id='paper-list' style='list-style:none; padding-left:20px; margin-top:20px; font-family:monospace;'>")
         for html_file in html_files:
             fname = os.path.basename(html_file)
             paper_id = fname.replace(".html", "")
@@ -227,7 +304,9 @@ class AbsHandler(tornado.web.RequestHandler):
             title = get_title(html_file)
             count = counts.get(paper_id, 0)
             indicator = heat_indicator(count)
-            self.write(f'<li>{indicator} <a href="{link}">{paper_id}</a> {title}</li>')
+            chat_link = (f'<a class="row-chat" href="/chat/{paper_id}" '
+                         f'title="Chat with this paper">&#128172;</a>')
+            self.write(f'<li>{chat_link}{indicator} <a href="{link}">{paper_id}</a> {title}</li>')
         self.write("</ul>")
         self.write(toggle_js)
         self.write("</body></html>")
@@ -238,14 +317,186 @@ class SilentHandler(tornado.web.RequestHandler):
         self.finish()
 
 
+# ── Chat handlers ──
+
+class ChatPageHandler(tornado.web.RequestHandler):
+    def get(self, paper_id):
+        with open(CHAT_UI_PATH, "r", encoding="utf-8") as f:
+            html = f.read()
+        abs_file = os.path.join(abs_dir, f"{paper_id}.html")
+        title = ""
+        if os.path.exists(abs_file):
+            try:
+                title = get_title(abs_file)
+            except Exception:
+                title = ""
+        html = html.replace("__PAPER_TITLE__", tornado.escape.xhtml_escape(title))
+        html = html.replace("__PAPER_ID__", paper_id)
+        # cache-bust the chat JS/CSS so edits are always picked up by the browser
+        ver = "0"
+        try:
+            vdir = os.path.join(static_dir, "vendor", "chat")
+            ver = str(int(max(os.path.getmtime(os.path.join(vdir, f))
+                              for f in ("app.js", "tts.js"))))
+        except Exception:
+            pass
+        html = html.replace("__ASSET_VER__", ver)
+        self.set_header("Content-Type", "text/html; charset=utf-8")
+        self.set_header("Cache-Control", "no-cache")
+        self.finish(html)
+
+
+class TTSHandler(tornado.web.RequestHandler):
+    """Thin pass-through to Google translate_tts so the browser loads the MP3 from
+    our own origin (avoids consent redirects / cross-origin issues). Uses the Google
+    engine only; adds no TTS dependency. One chunk per request."""
+
+    async def get(self):
+        q = self.get_argument("q", "")
+        tl = self.get_argument("tl", "en")
+        if not q:
+            self.set_status(400)
+            self.finish("missing q")
+            return
+        url = ("https://translate.google.com/translate_tts?ie=UTF-8"
+               f"&tl={tornado.escape.url_escape(tl)}&client=tw-ob"
+               f"&q={tornado.escape.url_escape(q)}")
+        try:
+            import urllib.request as _u
+            req = _u.Request(url, headers={
+                "User-Agent": "Mozilla/5.0",
+                "Referer": "https://translate.google.com/",
+            })
+            # run the blocking fetch off the event loop
+            data = await tornado.ioloop.IOLoop.current().run_in_executor(
+                None, lambda: _u.urlopen(req, timeout=20).read())
+        except Exception as e:
+            self.set_status(502)
+            self.finish(f"tts fetch failed: {e}")
+            return
+        self.set_header("Content-Type", "audio/mpeg")
+        self.set_header("Cache-Control", "public, max-age=86400")
+        self.finish(data)
+
+
+class ChatHistoryHandler(tornado.web.RequestHandler):
+    def get(self, paper_id):
+        chat = chat_mgr.get_loaded(paper_id)
+        self.set_header("Content-Type", "application/json")
+        self.finish(json.dumps({"paper_id": paper_id, "messages": chat.messages}))
+
+    def delete(self, paper_id):
+        index = int(self.get_argument("i", "-1"))
+        chat = chat_mgr.get_loaded(paper_id)
+        ok = chat.delete_message(index)
+        self.set_status(200 if ok else 404)
+        self.finish(json.dumps({"ok": ok}))
+
+
+class ChatSessionHandler(tornado.web.RequestHandler):
+    def delete(self, paper_id):
+        chat_mgr.clear_session(paper_id)
+        self.finish(json.dumps({"ok": True}))
+
+
+class ChatMessageHandler(tornado.web.RequestHandler):
+    """Fire-and-forget: runs one prompt turn on a background thread. Output is
+    delivered to the browser over the SSE /stream endpoint."""
+
+    def post(self, paper_id):
+        body = json.loads(self.request.body or b"{}")
+        text = (body.get("text") or "").strip()
+        if not text:
+            self.set_status(400)
+            self.finish(json.dumps({"error": "empty"}))
+            return
+        import threading
+        threading.Thread(target=chat_mgr.send, args=(paper_id, text), daemon=True).start()
+        self.finish(json.dumps({"ok": True}))
+
+
+class ChatStreamHandler(tornado.web.RequestHandler):
+    """Server-sent events: subscribes to a paper's live agent output."""
+
+    async def get(self, paper_id):
+        import queue as _queue
+        self.set_header("Content-Type", "text/event-stream")
+        self.set_header("Cache-Control", "no-cache")
+        self.set_header("Connection", "keep-alive")
+        chat = chat_mgr.get_loaded(paper_id)
+        q: "_queue.Queue" = _queue.Queue()
+        chat.subscribe(q)
+        self._q = q
+        self._chat = chat
+        self._closed = False
+        try:
+            while not self._closed:
+                try:
+                    ev = q.get(timeout=0.5)
+                except _queue.Empty:
+                    try:
+                        self.write(": ping\n\n")
+                        await self.flush()
+                    except Exception:
+                        break
+                    continue
+                self.write("data: " + json.dumps(ev) + "\n\n")
+                await self.flush()
+                if ev.get("type") == "done":
+                    break
+        except Exception:
+            pass
+        finally:
+            chat.unsubscribe(q)
+
+    def on_connection_close(self):
+        self._closed = True
+        try:
+            self._chat.unsubscribe(self._q)
+        except Exception:
+            pass
+
+
+class ChatIndexHandler(tornado.web.RequestHandler):
+    def get(self):
+        chats = chat_manager.list_chats()
+        self.set_header("Content-Type", "text/html; charset=utf-8")
+        self.write("<html><head><meta charset='utf-8'><title>Chats</title>"
+                   "<style>body{font-family:-apple-system,sans-serif;max-width:720px;"
+                   "margin:40px auto;padding:0 16px;}a{color:#b31b1b;}"
+                   "li{margin:8px 0;font-family:monospace;}</style></head><body>")
+        self.write("<h2>&#128172; Paper chats</h2>")
+        if not chats:
+            self.write("<p>No chats yet. Open a paper and start chatting.</p>")
+        else:
+            self.write("<ul style='list-style:none;padding:0;'>")
+            for c in chats:
+                pid = c["paper_id"]
+                self.write(f"<li>&#128172; <a href='/chat/{pid}'>{pid}</a> "
+                           f"<span style='color:#888'>({c['count']} messages)</span> "
+                           f"&middot; <a href='/abs/{pid}.html' style='color:#555'>abstract</a></li>")
+            self.write("</ul>")
+        self.write("</body></html>")
+
+
 def make_app():
     return tornado.web.Application([
         (r'/(favicon.ico)', tornado.web.StaticFileHandler, {"path": ""}),
         (r"/\.well-known/.*", SilentHandler),
         (r"/static/(.*)", tornado.web.StaticFileHandler, {"path": static_dir}),
+        (r"/chat/images/(.*)", tornado.web.StaticFileHandler,
+         {"path": os.path.join(os.path.dirname(os.path.abspath(__file__)), "chat", "images")}),
         (r"/", AbsHandler),
         (r"/abs/", AbsHandler),
-        (r"/abs/(.*)", AbsPageHandler, {"path": abs_dir}),
+        (r"/tts", TTSHandler),
+        (r"/chat", ChatIndexHandler),
+        (r"/chat/", ChatIndexHandler),
+        (r"/chat/([^/]+)/message", ChatMessageHandler),
+        (r"/chat/([^/]+)/stream", ChatStreamHandler),
+        (r"/chat/([^/]+)/history", ChatHistoryHandler),
+        (r"/chat/([^/]+)/session", ChatSessionHandler),
+        (r"/chat/([^/]+)", ChatPageHandler),
+        (r"/abs/(.*)", AbsPageHandler),
         (r"/pdf/([0-9.]+)", PDFHandler),
     ])
 
@@ -377,5 +628,11 @@ if __name__ == "__main__":
     app = make_app()
     app.listen(9000)
     print("arxiv.org mirror is running: http://localhost:9000")
-    tornado.ioloop.IOLoop.current().start()
+    try:
+        tornado.ioloop.IOLoop.current().start()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        print("Shutting down paper-chat processes...")
+        chat_mgr.stop_all()
 
