@@ -4,7 +4,11 @@
     "pseudo-tavily": {
       "type": "local",
       "command": ["python3.12", "mcp/pseudo_tavily/server.py"],
-      "enabled": true
+      "enabled": true,
+      "timeout": 600000,
+      "environment": {
+        "MCP_SERVER_REQUEST_TIMEOUT": "600000"
+      }
     }
   }
 }

@@ -11,12 +11,14 @@ No LLM is involved anywhere: search results and page text are extracted purely
 by walking the DOM via ``agent-browser eval``.
 """
 
+import functools
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 
@@ -35,6 +37,20 @@ CHROME_ROOT = os.path.expanduser(
     "~/Library/Application Support/Google/Chrome"
 )
 _DEFAULT_SRC = os.path.join(CHROME_ROOT, "Default")
+
+# Durable record of which tab is "ours" so a restarted server can re-adopt the
+# same working tab instead of starting blind. Per-session so instances don't
+# clobber each other's state. The live browser is always the source of truth;
+# this file only speeds up picking our tab among whatever is open.
+if SESSION == "pseudo_tavily":
+    STATE_FILE = os.path.join(_PKG_DIR, ".tab-state.json")
+else:
+    STATE_FILE = os.path.join(
+        _PKG_DIR, ".tab-state-" + re.sub(r"[^A-Za-z0-9_.-]", "_", SESSION) + ".json"
+    )
+# Stable label we pin on our canonical tab; survives id churn and lets us
+# recognize our tab across restarts even when the saved id is stale.
+CANONICAL_LABEL = "pt_main"
 
 # Files/dirs that carry login state and are worth copying from Default.
 _LOGIN_STATE_ITEMS = [
@@ -131,6 +147,42 @@ def _proxies():
 
 class BrowserError(RuntimeError):
     """Raised when an agent-browser command fails."""
+
+
+# ── Single-browser serialization ────────────────────────────────────────────
+# All tools drive ONE headed Chrome (one session, one profile, one active tab),
+# and Chrome genuinely cannot service two navigations/evals at once. FastMCP
+# runs each sync tool in its own worker thread and dispatches requests
+# concurrently, so without a lock two overlapping calls (e.g. a deep-research
+# search fan-out, or a search overlapping a webfetch) would stomp on the same
+# tab and hang until the client gives up with "-32001 request timed out".
+#
+# We serialize at the public-entry granularity: one tool call holds the lock for
+# its whole open→fill→press→wait→eval sequence, so it is atomic against other
+# tool calls. A reentrant lock lets composed calls nest freely on one thread
+# (crawl_site → map_site + extract_url → fetch_page) without self-deadlock.
+# Concurrent callers queue; a caller that waits past PSEUDO_TAVILY_BUSY_TIMEOUT
+# gets a clean "busy" error instead of wedging the browser or hanging the client.
+_BROWSER_LOCK = threading.RLock()
+_BUSY_TIMEOUT = float(os.environ.get("PSEUDO_TAVILY_BUSY_TIMEOUT", "240"))
+
+
+def serialized(fn):
+    """Run ``fn`` while holding the single-browser lock (bounded wait)."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not _BROWSER_LOCK.acquire(timeout=_BUSY_TIMEOUT):
+            raise BrowserError(
+                "pseudo-tavily browser busy with another request "
+                "(waited %ss); retry shortly." % _BUSY_TIMEOUT
+            )
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _BROWSER_LOCK.release()
+
+    return wrapper
 
 
 # ── agent-browser subprocess wrapper ───────────────────────────────────────
@@ -296,6 +348,166 @@ def close_browser():
         pass
 
 
+# ── Durable tab state ───────────────────────────────────────────────────────
+def _load_state():
+    """Read the persisted tab state, or {} if absent/corrupt."""
+    try:
+        with open(STATE_FILE, "r") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(tab_id):
+    """Persist the canonical tab id (best-effort; never raises)."""
+    try:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"tab_id": tab_id, "label": CANONICAL_LABEL,
+                       "updated_at": time.time()}, f)
+        os.replace(tmp, STATE_FILE)
+    except OSError:
+        pass
+
+
+def _list_tabs():
+    """Return the live tab list [{tabId,label,url,active,...}], [] on failure."""
+    proc = _run(["tab", "list", "--json"], timeout=15, check=False)
+    try:
+        d = json.loads((proc.stdout or "{}").strip() or "{}")
+    except json.JSONDecodeError:
+        return []
+    tabs = (d.get("data") or {}).get("tabs") if isinstance(d, dict) else None
+    return tabs if isinstance(tabs, list) else []
+
+
+def _is_disposable(tab):
+    """True if a tab is one WE plausibly leaked and may close on reconcile.
+
+    Conservative on purpose: only blank tabs and Google surfaces (home,
+    /search, the /sorry interstitial) count. A page the user opened themselves
+    (some article, their mail, etc.) is left untouched.
+    """
+    url = (tab.get("url") or "").lower()
+    if url in ("", "about:blank", "chrome://newtab/"):
+        return True
+    return "google." in url
+
+
+def _switch(ref):
+    """Switch to a tab by id or label; return True on success."""
+    p = _run(["tab", str(ref)], timeout=15, check=False)
+    return p.returncode == 0
+
+
+def _tab_matches(tab, ref):
+    """True if a tab dict corresponds to the given id-or-label ref."""
+    return ref and (tab.get("tabId") == ref or tab.get("label") == ref)
+
+
+def _pick_canonical(tabs, saved):
+    """Choose which live tab should be our canonical one, by priority.
+
+    1. the saved tab (id or label) if still alive;
+    2. our labelled tab if present;
+    3. any Google tab that has a query box (an active results/home page);
+    4. the active tab;
+    5. None -> caller must create one.
+    """
+    saved_id = (saved or {}).get("tab_id")
+    for t in tabs:
+        if _tab_matches(t, saved_id):
+            return t
+    for t in tabs:
+        if t.get("label") == CANONICAL_LABEL:
+            return t
+    for t in tabs:
+        if "google." in (t.get("url") or "").lower():
+            return t
+    for t in tabs:
+        if t.get("active"):
+            return t
+    return tabs[0] if tabs else None
+
+
+def check_status():
+    """Read-only snapshot of the browser/tab situation. Mutates nothing."""
+    running = _session_running()
+    if not running:
+        return {"session_running": False, "tab_count": 0,
+                "canonical_tab": None, "canonical_url": "", "extra_tabs": []}
+    tabs = _list_tabs()
+    saved = _load_state()
+    chosen = _pick_canonical(tabs, saved)
+    chosen_id = chosen.get("tabId") if chosen else None
+    extras = [t.get("tabId") for t in tabs if t.get("tabId") != chosen_id]
+    return {
+        "session_running": True,
+        "tab_count": len(tabs),
+        "canonical_tab": chosen_id,
+        "canonical_url": (chosen.get("url") if chosen else "") or "",
+        "extra_tabs": extras,
+        "saved_tab": saved.get("tab_id"),
+    }
+
+
+def soft_restart():
+    """Reconcile live browser state down to a single canonical tab.
+
+    The live ``tab list`` is the source of truth; the saved state file only
+    helps pick which existing tab is ours. We adopt one tab, close the leftover
+    disposable tabs (blank/Google surfaces) from any prior buggy run, and
+    persist the adopted tab's id. A tab the user opened themselves is left
+    alone. Returns the resulting :func:`check_status` snapshot.
+    """
+    ensure_browser()
+    tabs = _list_tabs()
+    saved = _load_state()
+    chosen = _pick_canonical(tabs, saved)
+
+    if chosen is None:
+        # Nothing usable: create our labelled tab from scratch.
+        p = _run(["tab", "new", "--label", CANONICAL_LABEL], timeout=30, check=False)
+        try:
+            d = json.loads((p.stdout or "{}").strip() or "{}")
+            chosen_id = (d.get("data") or {}).get("tabId")
+        except json.JSONDecodeError:
+            chosen_id = None
+        _save_state(chosen_id or CANONICAL_LABEL)
+        return check_status()
+
+    chosen_id = chosen.get("tabId")
+    _switch(chosen_id)
+    # Close only the leftover tabs that are plausibly ours; keep user tabs.
+    for t in tabs:
+        if t.get("tabId") == chosen_id:
+            continue
+        if _is_disposable(t):
+            _run(["tab", "close", t.get("tabId")], timeout=15, check=False)
+    _switch(chosen_id)
+    _save_state(chosen_id)
+    return check_status()
+
+
+# Run the reconcile exactly once per process, lazily, under the browser lock.
+_reconciled = False
+
+
+def _ensure_reconciled():
+    global _reconciled
+    if _reconciled:
+        return
+    with _BROWSER_LOCK:
+        if _reconciled:
+            return
+        try:
+            soft_restart()
+        except Exception:
+            pass
+        _reconciled = True
+
+
 # ── Tab health / peek ──────────────────────────────────────────────────────
 def _current_url():
     """Best-effort current URL, '' if the tab is gone/unreachable."""
@@ -309,6 +521,7 @@ def _current_url():
     return ""
 
 
+@serialized
 def tab_info():
     """Peek at the active tab: {url, title, tabs}. Safe to call anytime."""
     ensure_browser()
@@ -327,19 +540,32 @@ def tab_info():
 
 
 def _ensure_live_tab():
-    """Make sure a usable tab exists; if the page was closed, reopen a blank one.
+    """Make sure our single canonical tab is the active, controllable page.
 
-    agent-browser auto-reconnects to its daemon, but the active tab can be
-    closed by the user. When navigation targets fail we fall back to opening a
-    fresh tab so a session is never left without a controllable page.
+    agent-browser auto-reconnects to its daemon, but the active pointer can
+    drift (or the tab can be closed). We first try to re-select our canonical
+    tab — by saved id, then by label — so we keep operating on ONE tab instead
+    of spawning a new blank each time (the old behaviour that leaked
+    ``(blank + google) × N`` tabs). Only if nothing usable remains do we create
+    a fresh labelled tab, and persist it.
     """
-    url = _current_url()
-    if url:
+    if _current_url():
         return
+    # Active pointer is dead/empty: try to return to our known tab.
+    saved_id = (_load_state() or {}).get("tab_id")
+    if saved_id and _switch(saved_id) and _current_url():
+        return
+    if _switch(CANONICAL_LABEL) and _current_url():
+        return
+    # Nothing to re-adopt: create our labelled tab and record it.
+    p = _run(["tab", "new", "--label", CANONICAL_LABEL], timeout=30, check=False)
     try:
-        _run(["tab", "new"], timeout=30, check=False)
-    except Exception:
-        pass
+        d = json.loads((p.stdout or "{}").strip() or "{}")
+        new_id = (d.get("data") or {}).get("tabId")
+    except json.JSONDecodeError:
+        new_id = None
+    if new_id:
+        _save_state(new_id)
     if not _current_url():
         # Last resort: relaunch the session on about:blank.
         _run(["open"], timeout=90, check=False)
@@ -377,16 +603,18 @@ def _dismiss_consent():
         return False
 
 
-# JS that scrapes the Google results page into [{title,url,content}].
+# JS that scrapes the Google results page into [{title,url,content,cite}].
 #
 # Modern Google wraps each organic result link as
-# ``https://www.google.com/goto?url=<opaque token>`` (the real destination is
-# no longer in the href). So we DON'T try to read the target from the href.
-# Instead we keep every anchor that contains an <h3> (those are the organic
-# results) and reconstruct the readable destination URL from the result's
-# <cite> breadcrumb (e.g. "https://doc.rust-lang.org › book › ch04 …"). The
-# navigable google href is kept as a fallback so page-text extraction still
-# works even when the cite is truncated.
+# ``https://www.google.com/goto?url=<opaque token>`` — the real destination is
+# NOT in the href and is NOT recoverable from the page. We deliberately do NOT
+# try to reconstruct it (the old <cite>-breadcrumb parsing fabricated truncated,
+# often 404/redirecting URLs like "github.com/04_gqa/README" or "arxiv.org/abs").
+# A human never reads the URL off the page — they click the link and see where
+# they land. So ``url`` here is the *navigable* google href; the caller resolves
+# the true destination by actually opening it (see fetch_page). ``cite`` is the
+# visible breadcrumb text, kept only as a human-readable hint for choosing which
+# result to open — never treated as the real URL.
 _GOOGLE_EXTRACT_JS = r"""
 (() => {
   const out = [];
@@ -395,29 +623,10 @@ _GOOGLE_EXTRACT_JS = r"""
   // the /goto? and /url? result wrappers are explicitly allowed through.
   const chrome = /accounts\.google|policies\.google|support\.google|\/preferences|\/setprefs|\/advanced_search/i;
 
-  // Parse a cite breadcrumb into a URL, but ONLY when it is actually a URL
-  // crumb ("https://host › path › …"). Date/comment cites like
-  // "100+ comments · 4 years ago" or "2 years ago" are NOT URLs -> return ''
-  // so the caller falls back to the navigable google href.
-  const citeFull = (cite) => {
-    if (!cite || !/^https?:\/\//i.test(cite.trim())) return '';
-    const parts = cite.split('›').map(p => p.trim()).filter(Boolean);
-    let origin = '';
-    try { origin = new URL(parts[0]).origin; } catch (e) { return ''; }
-    // Append the non-truncated path crumbs ("…"/"..." marks a cut-off tail).
-    const segs = [];
-    for (let i = 1; i < parts.length; i++) {
-      const p = parts[i];
-      if (!p || p.includes('…') || p.includes('...')) break;
-      segs.push(encodeURIComponent(p).replace(/%2F/gi, '/'));
-    }
-    return segs.length ? origin + '/' + segs.join('/') : origin;
-  };
-
   const anchors = Array.from(document.querySelectorAll('a')).filter(a => a.querySelector('h3'));
   for (const a of anchors) {
     const ghref = a.href || '';
-    if (chrome.test(ghref)) continue;
+    if (!ghref || chrome.test(ghref)) continue;
     const h3 = a.querySelector('h3');
     const title = (h3 ? h3.innerText : '').trim();
     if (!title) continue;
@@ -427,8 +636,7 @@ _GOOGLE_EXTRACT_JS = r"""
     for (let i = 0; i < 5 && block.parentElement; i++) block = block.parentElement;
 
     const citeEl = block ? block.querySelector('cite') : null;
-    const citeText = citeEl ? citeEl.innerText : '';
-    const url = citeFull(citeText) || ghref;
+    const cite = (citeEl ? citeEl.innerText : '').trim();
 
     let content = '';
     if (block) {
@@ -438,10 +646,13 @@ _GOOGLE_EXTRACT_JS = r"""
     }
     if (content.length > 600) content = content.slice(0, 600);
 
-    const key = url.split('#')[0];
-    if (!key || seen.has(key)) continue;
+    // Dedup on the navigable href (the only stable per-result key we have).
+    const key = ghref.split('#')[0];
+    if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ title, url, content, nav: ghref });
+    // url = the navigable google link; the real destination is resolved by
+    // opening it. cite is a display-only hint, NOT a usable URL.
+    out.push({ title, url: ghref, content, cite });
   }
   return out;
 })()
@@ -469,6 +680,28 @@ def _on_google_with_box():
     return bool(has_box)
 
 
+@serialized
+def _results_page_ready(timeout_ms=9000):
+    """Poll until the current tab shows organic result anchors (a>h3).
+
+    More reliable than waiting on the word "results" or networkidle: those can
+    pass on the home page or an interstitial, whereas an ``a > h3`` means the
+    organic results list has actually rendered. Returns True once seen.
+    """
+    deadline = time.time() + max(timeout_ms, 0) / 1000.0
+    while True:
+        try:
+            n = _eval("(() => document.querySelectorAll('a h3').length)()", timeout=10)
+        except BrowserError:
+            n = 0
+        if isinstance(n, (int, float)) and n > 0:
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.4)
+
+
+@serialized
 def search(query, max_results=10, lang=None, time_range=None, topic="general"):
     """Run a Google search in headed Chrome and return [{title,url,content}].
 
@@ -478,37 +711,57 @@ def search(query, max_results=10, lang=None, time_range=None, topic="general"):
     path is deliberately avoided.
     """
     ensure_browser()
+    _ensure_reconciled()
     _ensure_live_tab()
 
-    # Reuse the Google page that's already open when possible: if the current
-    # tab is on google.com and still has a query box, we just retype into it
-    # instead of re-navigating to the home page. Only when we're not already on
-    # Google (or the box is gone) do we load the home page first.
+    # Reuse the one shared tab the way a human would, in priority order:
+    #   1. Already on a Google page with a query box → just retype into it.
+    #   2. Not on Google (e.g. we fetched an article into this tab) → step BACK
+    #      in history; a prior search left the Google results page (which has a
+    #      box) one hop back, so Back returns to it without a fresh page load.
+    #   3. Still no box (no history, or Back landed somewhere else) → load the
+    #      google.com home page as a last resort.
+    # This keeps the session on a single tab and avoids re-navigating to the
+    # home page every call.
     if not _on_google_with_box():
-        _run(["open", "https://www.google.com/"], timeout=90)
+        _run(["back"], timeout=20, check=False)
+        if not _on_google_with_box():
+            _run(["open", "https://www.google.com/"], timeout=90)
     _dismiss_consent()
 
-    # Find the search box, type the query, submit with Enter.
+    # Find the search box and type the query (the human way).
     box = "textarea[name=q], input[name=q]"
     try:
         _run(["wait", box], timeout=20, check=False)
+        _run(["click", box], timeout=15, check=False)  # focus so Enter submits
         _run(["fill", box, query], timeout=20)
     except BrowserError:
         # Fallback: focus then keyboard-type (no selector).
         _run(["click", box], timeout=15, check=False)
         _run(["keyboard", "type", query], timeout=20, check=False)
-    _run(["press", "Enter"], timeout=20)
+    _run(["press", "Enter"], timeout=20, check=False)
 
-    # Wait for the results list to render rather than a fixed sleep.
-    _run(["wait", "--text", "results", "--timeout", "8000"], timeout=12, check=False)
+    # Submit reliably: pressing Enter can be swallowed by the autocomplete
+    # dropdown or lost when focus isn't on the box, leaving us on the home page
+    # with no results. If we're not on a /search page shortly after Enter,
+    # submit the form directly — exactly what clicking the "Google Search"
+    # button does (same navigation, still no direct /search?q= URL typed in).
+    if not _results_page_ready(1500):
+        _eval(
+            "(() => { const e=document.querySelector('textarea[name=q],input[name=q]');"
+            " if (e && e.form) { e.form.submit(); return true; } return false; })()",
+            timeout=10,
+        )
+
+    # Wait for actual organic result anchors (a>h3) to render — not just the
+    # word "results" or networkidle, which can pass on a blank/interstitial page.
+    _results_page_ready(9000)
     try:
         _run(["wait", "--load", "networkidle"], timeout=20, check=False)
     except BrowserError:
         pass
     _dismiss_consent()
 
-    # Optional refinement via the standard UI URL params only AFTER an
-    # organic search has established session cookies (news topic / time range).
     results = _eval(_GOOGLE_EXTRACT_JS, timeout=45) or []
     if not isinstance(results, list):
         results = []
@@ -532,6 +785,7 @@ _EXTRACT_LINKS_JS = r"""
 """
 
 
+@serialized
 def extract_url(url, timeout=90):
     """Navigate to url in headed Chrome and return {url,title,raw_content}.
 
@@ -687,6 +941,7 @@ def fetch_pdf(url, max_chars=200000, timeout=90):
     }
 
 
+@serialized
 def fetch_page(url, fmt="text", max_chars=200000, timeout=90):
     """Load url in the shared headed Chrome and return rendered content.
 
@@ -702,41 +957,65 @@ def fetch_page(url, fmt="text", max_chars=200000, timeout=90):
         return fetch_pdf(url, max_chars=max_chars, timeout=timeout)
 
     ensure_browser()
-    _run(["open", url], timeout=timeout)
+    _ensure_reconciled()
+    _ensure_live_tab()
+
+    # Navigate the link in the SINGLE shared tab (never open a new one), then
+    # read where we actually LAND. The real destination is never parsed from
+    # the href or the page — a Google result href is an opaque
+    # ``/goto?url=<token>`` that only resolves by navigating it (and any URL can
+    # redirect). ``final_url`` is therefore whatever Chrome ended up on, not
+    # what we guessed. We deliberately do NOT ``tab new``/``tab close`` around
+    # the fetch: that cycle used to move the daemon's active-tab pointer off the
+    # Google results tab, so the next search could no longer see it and spawned
+    # a fresh blank + Google tab, leaking ``(blank + google) × N`` tabs over a
+    # long-lived server. Reusing the one tab keeps the session at a single tab;
+    # the next search simply re-navigates it to google.com (see search()).
+    challenge = False
     try:
-        _run(["wait", "--load", "networkidle"], timeout=30, check=False)
-    except BrowserError:
+        _run(["open", url], timeout=timeout)
+        try:
+            _run(["wait", "--load", "networkidle"], timeout=30, check=False)
+        except BrowserError:
+            pass
+
+        cur = _current_url()
+        if isinstance(cur, dict):
+            cur = cur.get("url") or ""
+        final_url = cur or url
+        data = _eval(_EXTRACT_TEXT_JS, timeout=45) or {}
+        text = (data.get("text") or "") if isinstance(data, dict) else ""
+        title = (data.get("title") or "") if isinstance(data, dict) else ""
+
+        if _is_challenge(final_url, text):
+            # Leave the tab OPEN so the user can solve the captcha by hand.
+            challenge = True
+            raise ChallengeError(
+                "Robot/captcha challenge detected at %s. The Chrome window is "
+                "open and waiting — solve the challenge by hand, then call "
+                "webfetch again for the same URL." % final_url
+            )
+
+        content = _get_html_body(timeout=45) if fmt == "html" else text
+        truncated = False
+        if max_chars and len(content) > max_chars:
+            content = content[:max_chars]
+            truncated = True
+        return {
+            "url": final_url,          # the REAL page we landed on
+            "requested_url": url,      # what was asked for (differs on redirect)
+            "redirected": final_url.split("#")[0] != url.split("#")[0],
+            "title": title,
+            "format": fmt,
+            "content": content,
+            "truncated": truncated,
+            "via": ("proxy %s:%d" % (PROXY_HOST, PROXY_PORT)) if proxy_available() else "direct",
+        }
+    finally:
+        # Single shared tab: nothing to close. On a challenge the tab is left on
+        # the challenge page for the user to solve by hand; otherwise it stays
+        # on the fetched page and the next search re-navigates it to Google.
         pass
-
-    cur = _current_url()
-    if isinstance(cur, dict):
-        cur = cur.get("url") or ""
-    final_url = cur or url
-    data = _eval(_EXTRACT_TEXT_JS, timeout=45) or {}
-    text = (data.get("text") or "") if isinstance(data, dict) else ""
-    title = (data.get("title") or "") if isinstance(data, dict) else ""
-
-    if _is_challenge(final_url, text):
-        raise ChallengeError(
-            "Robot/captcha challenge detected at %s. The Chrome window is open "
-            "and waiting — solve the challenge by hand, then call webfetch again "
-            "for the same URL." % final_url
-        )
-
-    content = _get_html_body(timeout=45) if fmt == "html" else text
-    truncated = False
-    if max_chars and len(content) > max_chars:
-        content = content[:max_chars]
-        truncated = True
-    return {
-        "url": final_url,
-        "requested_url": url,
-        "title": title,
-        "format": fmt,
-        "content": content,
-        "truncated": truncated,
-        "via": ("proxy %s:%d" % (PROXY_HOST, PROXY_PORT)) if proxy_available() else "direct",
-    }
 
 
 def _page_links(url, timeout=90):
@@ -770,10 +1049,12 @@ def _match_paths(path, select_paths, exclude_paths):
     return True
 
 
+@serialized
 def map_site(url, max_depth=1, max_breadth=20, limit=50,
              allow_external=False, select_paths=None, exclude_paths=None):
     """BFS crawl collecting URLs (no page text). Returns ordered unique list."""
     ensure_browser()
+    _ensure_reconciled()
     start = urllib.parse.urlparse(url)
     base_reg = _registrable(start.netloc)
     seen = set()
@@ -807,6 +1088,7 @@ def map_site(url, max_depth=1, max_breadth=20, limit=50,
     return ordered[:limit]
 
 
+@serialized
 def crawl_site(url, max_depth=1, max_breadth=20, limit=50,
                allow_external=False, select_paths=None, exclude_paths=None):
     """Like map_site but also extract page text for each visited URL."""

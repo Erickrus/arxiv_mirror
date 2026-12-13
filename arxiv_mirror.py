@@ -270,6 +270,7 @@ class AbsHandler(tornado.web.RequestHandler):
         visits = load_visits()
         counts = {paper_id: len(ts) for paper_id, ts in visits.items()}
         max_count = max(counts.values()) if counts else 1
+        existing_chats = {c["paper_id"] for c in chat_manager.list_chats()}
 
         def heat_indicator(count):
             if count == 0:
@@ -293,6 +294,7 @@ class AbsHandler(tornado.web.RequestHandler):
           #paper-list a.row-chat { opacity:0; transition:opacity .12s;
             text-decoration:none; margin-left:6px; }
           #paper-list li:hover a.row-chat { opacity:1; }
+          #paper-list a.row-chat.has-chat { opacity:1; }
           #paper-list a.row-chat:hover { transform:scale(1.15); display:inline-block; }
         </style>
         '''
@@ -305,7 +307,7 @@ class AbsHandler(tornado.web.RequestHandler):
             title = get_title(html_file)
             count = counts.get(paper_id, 0)
             indicator = heat_indicator(count)
-            chat_link = (f'<a class="row-chat" href="/chat/{paper_id}" '
+            chat_link = (f'<a class="row-chat{" has-chat" if paper_id in existing_chats else ""}" href="/chat/{paper_id}" '
                          f'title="Chat with this paper">&#128172;</a>')
             self.write(f'<li>{chat_link}{indicator} <a href="{link}">{paper_id}</a> {title}</li>')
         self.write("</ul>")
@@ -394,6 +396,13 @@ class ChatHistoryHandler(tornado.web.RequestHandler):
         self.finish(json.dumps({"ok": ok}))
 
 
+def _strip_local_paths(text):
+    root = os.path.dirname(os.path.abspath(__file__))
+    for p in (root + "/", root.lstrip("/") + "/", root, root.lstrip("/")):
+        text = text.replace(p, "")
+    return text
+
+
 def _markdown_export(paper_id, title, messages):
     lines = [f"# {title or paper_id}", "",
              f"**Paper ID:** `{paper_id}`", ""]
@@ -424,7 +433,7 @@ def _markdown_export(paper_id, title, messages):
         if text:
             lines.append(text)
             lines.append("")
-    return "\n".join(lines).rstrip() + "\n"
+    return _strip_local_paths("\n".join(lines).rstrip() + "\n")
 
 
 class ChatExportHandler(tornado.web.RequestHandler):
@@ -532,8 +541,10 @@ class ChatIndexHandler(tornado.web.RequestHandler):
                     except Exception:
                         title = ""
                 title = tornado.escape.xhtml_escape(title or pid)
+                last = time.strftime("%Y-%m-%d %H:%M", time.localtime(c.get("mtime", 0)))
                 self.write(f"<li>&#128172; <a class='t' href='/chat/{pid}'>{title}</a>"
                            f"<div class='sub'>{pid} &middot; {c['count']} messages &middot; "
+                           f"last chat {last} &middot; "
                            f"<a href='/abs/{pid}.html'>abstract</a></div></li>")
             self.write("</ul>")
         self.write("</body></html>")
@@ -571,12 +582,14 @@ def sync_abs():
 
     filenames = list(sorted(glob.glob(os.path.join(pdf_dir, "*.pdf"))))
     tasks = []
+    pdf_ids = set()
     for filename in filenames:
         filename = os.path.basename(filename)
         arxiv_id = filename[:-4]
         v = arxiv_id.find("v")
         if v >= 0:
             arxiv_id = arxiv_id[:v]
+        pdf_ids.add(arxiv_id)
         abs_url = f"https://arxiv.org/abs/{arxiv_id}"
         abs_filename = os.path.join(abs_dir, f"{arxiv_id}.html")
         if not os.path.exists(abs_filename):
@@ -591,6 +604,12 @@ def sync_abs():
         futures = [pool.submit(_download_one, t) for t in tasks]
         for _ in tqdm.tqdm(as_completed(futures), total=len(futures)):
             pass
+
+    for html_file in glob.glob(os.path.join(abs_dir, "*.html")):
+        paper_id = os.path.basename(html_file).replace(".html", "")
+        if paper_id not in pdf_ids:
+            os.remove(html_file)
+            print(f"Removed orphaned abstract: {paper_id}")
 
 def download_binary(url, filename):
     if os.path.exists(filename):

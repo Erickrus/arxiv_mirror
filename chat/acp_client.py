@@ -26,6 +26,16 @@ import urllib.request
 import time
 
 
+# How long to wait for a single ACP JSON-RPC reply.
+# Control calls (initialize/session.new/load) should fail fast, but a
+# `session/prompt` turn can run for many minutes — a deep-research turn issues
+# dozens of serialized tool calls (each pseudo-tavily call may itself queue up
+# to its own busy timeout), so the whole-turn ceiling must be generous.
+# Overridable via env without a code change.
+_DEFAULT_RPC_TIMEOUT = float(os.environ.get("ACP_RPC_TIMEOUT", "60"))
+_PROMPT_TIMEOUT = float(os.environ.get("ACP_PROMPT_TIMEOUT", "1800"))
+
+
 def find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -158,7 +168,8 @@ class ACPClient:
         self._sse = SSEListener(self._http_base, self._handle_sse_event)
         self._sse.start()
 
-    def _send(self, method: str, params: dict, is_notification: bool = False) -> dict | None:
+    def _send(self, method: str, params: dict, is_notification: bool = False,
+              timeout: float | None = None) -> dict | None:
         msg: dict = {"jsonrpc": "2.0", "method": method, "params": params}
         if not is_notification:
             msg_id = self._next_id()
@@ -174,7 +185,7 @@ class ACPClient:
             raise RuntimeError("connection to opencode lost")
         if is_notification:
             return None
-        event.wait(timeout=300)
+        event.wait(timeout=_DEFAULT_RPC_TIMEOUT if timeout is None else timeout)
         with self._lock:
             self._pending.pop(msg_id, None)
             result = self._results.pop(msg_id, None)
@@ -411,7 +422,7 @@ class ACPClient:
         return self._send("session/prompt", {
             "sessionId": self._session_id,
             "prompt": [{"type": "text", "text": text}],
-        })
+        }, timeout=_PROMPT_TIMEOUT)
 
     def cancel(self):
         if self._session_id:

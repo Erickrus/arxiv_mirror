@@ -347,13 +347,19 @@ def list_chats() -> list[dict]:
         if not name.endswith(".json"):
             continue
         paper_id = name[:-5]
+        path = os.path.join(SESSIONS_DIR, name)
         try:
-            with open(os.path.join(SESSIONS_DIR, name), "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             msgs = data.get("messages", [])
         except Exception:
             msgs = []
-        out.append({"paper_id": paper_id, "count": len(msgs)})
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            mtime = 0
+        out.append({"paper_id": paper_id, "count": len(msgs), "mtime": mtime})
+    out.sort(key=lambda c: c["mtime"], reverse=True)
     return out
 
 

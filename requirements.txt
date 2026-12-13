@@ -6,3 +6,4 @@ beautifulsoup4
 tqdm
 pymupdf4llm==2.2
 openai
+mcp

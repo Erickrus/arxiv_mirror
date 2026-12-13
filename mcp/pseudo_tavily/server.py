@@ -57,8 +57,16 @@ def _apply_domain_filters(results, include_domains, exclude_domains):
     name="tavily-search",
     description=(
         "Real-time web search via a headed Chrome/Google session. Returns "
-        "Tavily-shaped results. NOTE: include_answer is always null (no LLM); "
-        "score is a rank-based heuristic."
+        "Tavily-shaped results. IMPORTANT: each result's `url` is a navigable "
+        "Google link (an opaque /goto?url= token), NOT the destination — Google "
+        "hides the real URL. Do not parse or guess it. To get the real page and "
+        "its real URL, pass that `url` to `webfetch`, which navigates it (like a "
+        "human clicking the link) and returns the actual landing URL to cite. "
+        "`display_url` is the visible breadcrumb, a hint for choosing results "
+        "only. NOTE: include_answer is always null (no LLM); score is a "
+        "rank-based heuristic. CONCURRENCY: a single shared Chrome serves all "
+        "tools, so this request may be QUEUED behind another in-flight tool "
+        "call and only runs once the browser is free (up to a 240s wait)."
     ),
 )
 def tavily_search(
@@ -89,7 +97,13 @@ def tavily_search(
     for i, r in enumerate(raw):
         entry = {
             "title": r.get("title", ""),
+            # url is the NAVIGABLE Google result link (an opaque /goto?url=token).
+            # The real destination is NOT in it and must not be parsed/guessed —
+            # pass this url to webfetch, which navigates it and returns the real
+            # landing url to cite. ``display_url`` is Google's visible breadcrumb,
+            # a human-readable hint for choosing results (not a usable URL).
             "url": r.get("url", ""),
+            "display_url": r.get("cite", ""),
             "content": r.get("content", ""),
             "score": _score(i),
             "raw_content": None,
@@ -115,7 +129,10 @@ def tavily_search(
     name="tavily-extract",
     description=(
         "Extract page content from one or more URLs using headed Chrome DOM "
-        "reading (no LLM). Returns Tavily-shaped extract results."
+        "reading (no LLM). Returns Tavily-shaped extract results. CONCURRENCY: "
+        "a single shared Chrome serves all tools, so this request may be QUEUED "
+        "behind another in-flight tool call and only runs once the browser is "
+        "free (up to a 240s wait)."
     ),
 )
 def tavily_extract(
@@ -151,7 +168,10 @@ def tavily_extract(
     name="tavily-map",
     description=(
         "Map a website: BFS crawl collecting same-domain URLs (no page text, "
-        "no LLM). Returns Tavily-shaped map results."
+        "no LLM). Returns Tavily-shaped map results. CONCURRENCY: a single "
+        "shared Chrome serves all tools, so this request may be QUEUED behind "
+        "another in-flight tool call and only runs once the browser is free "
+        "(up to a 240s wait)."
     ),
 )
 def tavily_map(
@@ -186,7 +206,11 @@ def tavily_map(
     description=(
         "Crawl a website: BFS same-domain pages and extract each page's text "
         "via headed Chrome DOM reading. 'instructions' is accepted but ignored "
-        "(no LLM). Returns Tavily-shaped crawl results."
+        "(no LLM). Returns Tavily-shaped crawl results. CONCURRENCY: a single "
+        "shared Chrome serves all tools, so this request may be QUEUED behind "
+        "another in-flight tool call and only runs once the browser is free "
+        "(up to a 240s wait); a crawl itself holds the browser for its whole "
+        "multi-page run."
     ),
 )
 def tavily_crawl(
@@ -221,19 +245,28 @@ def tavily_crawl(
 @mcp.tool(
     name="webfetch",
     description=(
-        "Fetch a single URL by loading it in the SAME real, headed Chrome "
-        "session used by the tavily-* tools (shared profile, with proxy "
-        "auto-detection at 127.0.0.1:7890). Returns the rendered page as "
-        "readable text (default) or <body> HTML. If a robot/captcha check "
-        "appears, it stops and leaves the window open for you to solve by "
-        "hand, then retry the same URL. "
+        "Fetch a single URL by opening it in a NEW tab in the SAME real, headed "
+        "Chrome session used by the tavily-* tools (shared profile, with proxy "
+        "auto-detection at 127.0.0.1:7890) — like a human clicking a link. "
+        "Accepts either a direct URL or a tavily-search result `url` (the opaque "
+        "/goto? link); it navigates and lands on the real page. The result's "
+        "`url` is the REAL landing URL (what to cite), `requested_url` is what "
+        "was asked for, and `redirected` is true when they differ (e.g. a dead "
+        "link bounced to a homepage). Returns the rendered page as readable text "
+        "(default) or <body> HTML. If the page is an error/404 or clearly off "
+        "the requested topic, that shows in the returned title/content/redirected "
+        "— pick another source rather than citing it. If a robot/captcha check "
+        "appears, it stops (status='challenge') and leaves the tab open for you "
+        "to solve by hand, then retry the same URL. "
         "PDF URLs (including arxiv /abs/ or /pdf/ links) are downloaded over "
         "HTTP instead of opened in the browser and saved to the project's pdf/ "
         "mirror (an already-mirrored paper is reused). webfetch does NOT "
         "extract PDF text itself — the project's own pipeline (pdf_to_md) "
         "handles that; the result gives kind='pdf', saved_path, and from_cache "
         "so the system can process the file. content is empty for PDFs. "
-        "No LLM involved."
+        "No LLM involved. CONCURRENCY: a single shared Chrome serves all tools, "
+        "so this request may be QUEUED behind another in-flight tool call and "
+        "only runs once the browser is free (up to a 240s wait)."
     ),
 )
 def webfetch(
@@ -264,6 +297,29 @@ def webfetch(
     data["response_time"] = round(time.time() - t0, 3)
     data["request_id"] = _request_id()
     return data
+
+
+@mcp.tool(
+    name="check-status",
+    description=(
+        "Report the shared headed-Chrome session's current tab situation "
+        "WITHOUT changing anything: whether the session is running, how many "
+        "tabs are open, which one is the canonical working tab and its URL, and "
+        "any extra tabs. Pass reconcile=true to also COLLAPSE the session back "
+        "to a single canonical tab — it closes leftover blank/Google tabs from "
+        "a prior run (never tabs you opened yourself) and persists the chosen "
+        "tab to disk so a server restart re-adopts it instead of starting "
+        "blind. Reconcile also runs automatically on the first search/fetch "
+        "after startup; this tool just lets you trigger or inspect it on demand."
+    ),
+)
+def check_status(reconcile: bool = False) -> dict:
+    t0 = time.time()
+    info = browser.soft_restart() if reconcile else browser.check_status()
+    info["reconciled"] = bool(reconcile)
+    info["response_time"] = round(time.time() - t0, 3)
+    info["request_id"] = _request_id()
+    return info
 
 
 if __name__ == "__main__":
