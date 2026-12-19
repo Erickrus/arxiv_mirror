@@ -22,6 +22,7 @@ pdf_dir = "pdf"
 # ── Paper chat (opencode-backed) ──
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "chat"))
 import chat_manager  # noqa: E402
+import docs_registry  # noqa: E402
 
 CHAT_UI_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chat", "ui.html")
 chat_mgr = chat_manager.ChatManager()
@@ -77,17 +78,61 @@ def _get_title_direct(html_file):
         return ""
 
 class PDFHandler(tornado.web.RequestHandler):
-    def get(self, pdf_id):
-        pdf_base_path = os.path.join(pdf_dir, pdf_id)
-        pdf_files = list(sorted(glob.glob(f"{pdf_base_path}*.pdf")))
-        if not pdf_files:
+    def get(self, doc_id):
+        # resolve from the registry first (serves misc pdfs too), else glob pdf/
+        root = os.path.dirname(os.path.abspath(__file__))
+        pdf_path = None
+        doc = docs_registry.get_doc(doc_id)
+        if doc and doc.get("source"):
+            full = os.path.join(root, doc["source"])
+            if full.lower().endswith(".pdf") and os.path.exists(full):
+                pdf_path = full
+        if not pdf_path:
+            pdf_base_path = os.path.join(pdf_dir, doc_id)
+            pdf_files = list(sorted(glob.glob(f"{pdf_base_path}*.pdf")))
+            if pdf_files:
+                pdf_path = sorted(pdf_files)[-1]
+        if not pdf_path:
             self.set_status(404)
             self.write("PDF not found.")
             return
-        latest_pdf = sorted(pdf_files)[-1]
-        with open(latest_pdf, "rb") as f:
+        with open(pdf_path, "rb") as f:
             self.set_header("Content-Type", "application/pdf")
             self.write(f.read())
+
+
+class DocPageHandler(tornado.web.RequestHandler):
+    """Read view: renders the doc's normalized markdown (all three kinds)."""
+
+    def get(self, doc_id):
+        md_path, _img_dir = chat_manager.ensure_markdown(doc_id)
+        with open(md_path, "r", encoding="utf-8", errors="ignore") as f:
+            md = f.read()
+        # image links are stored relative to chat/md/ as ../images/<id>/;
+        # rewrite to the served /chat/images/<id>/ path for the browser
+        md = md.replace(f"../images/{doc_id}/", f"/chat/images/{doc_id}/")
+        doc = docs_registry.get_doc(doc_id) or {}
+        title = tornado.escape.xhtml_escape(doc.get("title") or doc_id)
+        source = doc.get("source", "")
+        kind = doc.get("kind", "")
+        src_html = ""
+        if kind == "page" and source.startswith("http"):
+            src_html = (f'<a class="btn" href="{tornado.escape.xhtml_escape(source)}" '
+                        f'target="_blank">Open original &#8599;</a>')
+        elif kind in ("arxiv", "pdf"):
+            src_html = f'<a class="btn" href="/pdf/{doc_id}">PDF</a>'
+        html = README_HTML
+        embed = self.get_argument("embed", None) is not None
+        header = "" if embed else README_HEADER
+        header = header.replace("%%TITLE%%", title)
+        header = header.replace("%%DOC_ID%%", tornado.escape.xhtml_escape(doc_id))
+        header = header.replace("%%SRC_HTML%%", src_html)
+        html = html.replace("%%HEADER%%", header)
+        html = html.replace("%%TITLE%%", title)
+        html = html.replace("%%DOC_ID%%", tornado.escape.xhtml_escape(doc_id))
+        html = html.replace("%%MD_JSON%%", json.dumps(md))
+        self.set_header("Content-Type", "text/html; charset=utf-8")
+        self.finish(html)
 
 def get_browse_version():
     browse_dir = os.path.join(static_dir, "browse")
@@ -105,15 +150,11 @@ def get_header():
 <link rel="stylesheet" type="text/css" media="screen" href="/static/browse/{v}/css/arXiv.css" />
 
 <div class="columns is-vcentered is-hidden-mobile" id="cu-identity" style="">
-    <div class="column" id="cu-logo">
-        <a href="https://www.cornell.edu/">
-            <img src="/static/browse/{v}/images/icons/cu/cornell-reduced-white-SMALL.svg" alt="Cornell University">
-        </a>
-    </div>
+    <div class="column"></div>
 
     <div class="column">
         <h1 align="center" style="margin:0; display:inline-block; line-height:1.5; color:#fff; font-size:1.2rem;">
-            Arxiv Mirror
+            Personal Research Platform
             <a id="sort-toggle" href="#"
                style="color:#fff; margin-left:6px; text-decoration:none; font-size:0.8rem;">
                &#9660;
@@ -154,13 +195,8 @@ def load_visits():
 
 
 def record_visit(paper_id):
-    visits = load_visits()
-    if paper_id not in visits:
-        visits[paper_id] = []
-    visits[paper_id].append(time.strftime("%Y-%m-%d %H:%M:%S"))
-    with open(stats_file, "w") as f:
-        f.write(json.dumps(visits, indent=2))
-    return len(visits[paper_id])
+    # legacy name kept for compatibility; visits now live in docs.json
+    return docs_registry.record_visit(paper_id)
 
 
 CHAT_ICON_SNIPPET = '''
@@ -176,6 +212,77 @@ CHAT_ICON_SNIPPET = '''
           border-radius:6px; padding:6px 12px; text-decoration:none; font-size:14px;">
   &#128172; Chat with this paper
 </a>
+'''
+
+
+README_HEADER = '''<header>
+  <a href="/" title="Index">&larr;</a>
+  <span class="title">%%TITLE%%</span>
+  %%SRC_HTML%%
+  <a class="btn" href="/chat/%%DOC_ID%%">&#128172; Chat</a>
+</header>
+'''
+
+
+README_HTML = '''<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%%TITLE%%</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="stylesheet" href="/static/vendor/chat/default.min.css">
+<style>
+  :root { --fg:#1a1a1a; --bg:#fafafa; --accent:#b31b1b; --border:#e5e7eb; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+         color:var(--fg); background:var(--bg); }
+  header { position:sticky; top:0; z-index:5; background:var(--accent); color:#fff;
+           padding:10px 16px; display:flex; align-items:center; gap:10px; }
+  header a { color:#fff; text-decoration:none; }
+  header .title { font-size:15px; font-weight:600; flex:1; overflow:hidden;
+                  text-overflow:ellipsis; white-space:nowrap; }
+  header .btn { background:rgba(255,255,255,.15); color:#fff;
+                border:1px solid rgba(255,255,255,.4); border-radius:6px;
+                padding:5px 10px; font-size:13px; cursor:pointer; }
+  #content { max-width:780px; margin:0 auto; padding:24px 20px 80px; line-height:1.6; }
+  #content img { max-width:100%; height:auto; }
+  #content pre { background:#f6f8fa; border:1px solid var(--border); padding:10px;
+                 border-radius:8px; overflow-x:auto; }
+  #content code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; }
+  #content :not(pre) > code { background:#eef0f2; padding:1px 5px; border-radius:4px; }
+  #content pre code.hljs { background:transparent; padding:0; }
+  #content table { border-collapse:collapse; }
+  #content td, #content th { border:1px solid var(--border); padding:6px 10px; }
+  #content blockquote { border-left:4px solid var(--border); margin-left:0;
+                        padding-left:12px; color:#555; }
+</style>
+</head>
+<body>
+%%HEADER%%
+<div id="content"></div>
+<script>window.__MD__ = %%MD_JSON%%;</script>
+<script src="/static/vendor/chat/marked.min.js"></script>
+<script>
+  window.MathJax = { tex:{inlineMath:[['$','$'],['\\(','\\)']],
+                          displayMath:[['$$','$$'],['\\[','\\]']]},
+                     svg:{fontCache:'global'},
+                     startup:{typeset:false} };
+</script>
+<script src="/static/vendor/chat/tex-mml-svg.js"></script>
+<script src="/static/vendor/chat/highlight.min.js"></script>
+<script>
+  var el = document.getElementById('content');
+  el.innerHTML = marked.parse(window.__MD__);
+  if (window.hljs) {
+    el.querySelectorAll('pre code').forEach(function(b){
+      try { window.hljs.highlightElement(b); } catch (e) {}
+    });
+  }
+  if (window.MathJax && MathJax.typesetPromise) { MathJax.typesetPromise([el]).catch(function(){}); }
+</script>
+</body>
+</html>
 '''
 
 
@@ -201,9 +308,6 @@ class AbsPageHandler(tornado.web.RequestHandler):
             self.set_status(404)
             self.finish("Not found")
             return
-
-        count = record_visit(paper_id)
-        print(f"Visited: {paper_id} (count: {count})")
 
         with open(full, "r", encoding="utf-8") as f:
             html = f.read()
@@ -243,13 +347,23 @@ class AbsHandler(tornado.web.RequestHandler):
         # 2. Determine next sort mode (for toggle)
         next_sort = "mtime" if sort_mode == "name" else "name"
 
-        # 3. Sort files
-        html_files = glob.glob(os.path.join(abs_dir, "*.html"))
+        # 3. Load + sort docs from the registry (skip legacy orphans w/o a kind)
+        items = []
+        for doc_id, e in docs_registry.load_docs().items():
+            if not e.get("kind"):
+                continue
+            items.append({
+                "id": doc_id,
+                "kind": e.get("kind"),
+                "title": e.get("title") or doc_id,
+                "added": e.get("added", "2000-01-01 00:00:00"),
+                "visits": len(e.get("visits", [])),
+                "source": e.get("source", ""),
+            })
         if sort_mode == "name":
-            html_files = sorted(html_files, key=lambda p: os.path.basename(p).lower())
-            html_files = list(reversed(html_files))
+            items.sort(key=lambda d: d["id"].lower(), reverse=True)
         else:
-            html_files = sorted(html_files, key=get_added_time, reverse=True)
+            items.sort(key=lambda d: d["added"], reverse=True)
 
         # 4. Inject toggle script
         toggle_js = f'''
@@ -267,8 +381,7 @@ class AbsHandler(tornado.web.RequestHandler):
         '''
 
         # 5. Render
-        visits = load_visits()
-        counts = {paper_id: len(ts) for paper_id, ts in visits.items()}
+        counts = {d["id"]: d["visits"] for d in items}
         max_count = max(counts.values()) if counts else 1
         existing_chats = {c["paper_id"] for c in chat_manager.list_chats()}
 
@@ -288,6 +401,23 @@ class AbsHandler(tornado.web.RequestHandler):
             idx = min(int(level * (len(bars) - 1)), len(bars) - 1)
             return f'<span style="display:inline-block; width:1.2em; text-align:center; color:{color};">{bars[idx]}</span>'
 
+        def read_link(d):
+            if d["kind"] == "arxiv":
+                return f"/abs/{d['id']}.html"
+            if d["kind"] == "pdf":
+                return f"/pdf/{d['id']}"
+            return f"/doc/{d['id']}"
+
+        def source_link(d):
+            s = d["source"]
+            if d["kind"] == "page" and s.startswith("http"):
+                return (f' <a href="{tornado.escape.xhtml_escape(s)}" target="_blank" '
+                        f'style="text-decoration:none;" title="open original">&#8599;</a>')
+            if d["kind"] == "pdf":
+                return (f' <a href="/pdf/{d["id"]}" style="text-decoration:none;" '
+                        f'title="open PDF">&#128196;</a>')
+            return ""
+
         row_css = '''
         <style>
           #paper-list li { position:relative; padding:1px 0; }
@@ -296,20 +426,21 @@ class AbsHandler(tornado.web.RequestHandler):
           #paper-list li:hover a.row-chat { opacity:1; }
           #paper-list a.row-chat.has-chat { opacity:1; }
           #paper-list a.row-chat:hover { transform:scale(1.15); display:inline-block; }
+          #paper-list span.kind { color:#888; font-size:11px; margin-left:6px;
+            text-transform:uppercase; letter-spacing:.03em; }
         </style>
         '''
         self.write(f"<html><head>{row_css}</head><body>{get_header()}")
         self.write("<ul id='paper-list' style='list-style:none; padding-left:20px; margin-top:20px; font-family:monospace;'>")
-        for html_file in html_files:
-            fname = os.path.basename(html_file)
-            paper_id = fname.replace(".html", "")
-            link = f"/abs/{fname}"
-            title = get_title(html_file)
-            count = counts.get(paper_id, 0)
-            indicator = heat_indicator(count)
-            chat_link = (f'<a class="row-chat{" has-chat" if paper_id in existing_chats else ""}" href="/chat/{paper_id}" '
-                         f'title="Chat with this paper">&#128172;</a>')
-            self.write(f'<li>{chat_link}{indicator} <a href="{link}">{paper_id}</a> {title}</li>')
+        for d in items:
+            doc_id = d["id"]
+            title = tornado.escape.xhtml_escape(d["title"])
+            indicator = heat_indicator(d["visits"])
+            chat_link = (f'<a class="row-chat{" has-chat" if doc_id in existing_chats else ""}" href="/chat/{doc_id}" '
+                         f'title="Chat with this document">&#128172;</a>')
+            kind_badge = f'<span class="kind">[{d["kind"]}]</span>'
+            self.write(f'<li>{chat_link}{indicator} <a href="{read_link(d)}">{doc_id}</a> '
+                       f'{title}{kind_badge}{source_link(d)}</li>')
         self.write("</ul>")
         self.write(toggle_js)
         self.write("</body></html>")
@@ -324,17 +455,32 @@ class SilentHandler(tornado.web.RequestHandler):
 
 class ChatPageHandler(tornado.web.RequestHandler):
     def get(self, paper_id):
+        docs_registry.record_visit(paper_id)
         with open(CHAT_UI_PATH, "r", encoding="utf-8") as f:
             html = f.read()
-        abs_file = os.path.join(abs_dir, f"{paper_id}.html")
-        title = ""
-        if os.path.exists(abs_file):
-            try:
-                title = get_title(abs_file)
-            except Exception:
-                title = ""
+        doc = docs_registry.get_doc(paper_id) or {}
+        title = doc.get("title", "")
+        if not title:
+            abs_file = os.path.join(abs_dir, f"{paper_id}.html")
+            if os.path.exists(abs_file):
+                try:
+                    title = get_title(abs_file)
+                except Exception:
+                    title = ""
+        kind = doc.get("kind", "")
+        # left pane: rendered markdown (embed, no header) for pages, PDF for pdf/arxiv
+        source_url = f"/doc/{paper_id}?embed=1" if kind == "page" else f"/pdf/{paper_id}"
+        # back link: abstract for arxiv, PDF for pdf, read view otherwise
+        if kind == "arxiv":
+            back_url = f"/abs/{paper_id}.html"
+        elif kind == "pdf":
+            back_url = f"/pdf/{paper_id}"
+        else:
+            back_url = f"/doc/{paper_id}"
         html = html.replace("__PAPER_TITLE__", tornado.escape.xhtml_escape(title))
         html = html.replace("__PAPER_ID__", paper_id)
+        html = html.replace("__SOURCE_URL__", source_url)
+        html = html.replace("__BACK_URL__", back_url)
         # cache-bust the chat JS/CSS so edits are always picked up by the browser
         ver = "0"
         try:
@@ -533,19 +679,23 @@ class ChatIndexHandler(tornado.web.RequestHandler):
             self.write("<ul style='list-style:none;padding:0;'>")
             for c in chats:
                 pid = c["paper_id"]
-                title = ""
-                abs_file = os.path.join(abs_dir, f"{pid}.html")
-                if os.path.exists(abs_file):
-                    try:
-                        title = get_title(abs_file)
-                    except Exception:
-                        title = ""
+                doc = docs_registry.get_doc(pid) or {}
+                title = doc.get("title", "")
+                if not title:
+                    abs_file = os.path.join(abs_dir, f"{pid}.html")
+                    if os.path.exists(abs_file):
+                        try:
+                            title = get_title(abs_file)
+                        except Exception:
+                            title = ""
                 title = tornado.escape.xhtml_escape(title or pid)
+                kind = doc.get("kind", "")
+                src_href = f"/abs/{pid}.html" if kind == "arxiv" else f"/doc/{pid}"
                 last = time.strftime("%Y-%m-%d %H:%M", time.localtime(c.get("mtime", 0)))
                 self.write(f"<li>&#128172; <a class='t' href='/chat/{pid}'>{title}</a>"
                            f"<div class='sub'>{pid} &middot; {c['count']} messages &middot; "
                            f"last chat {last} &middot; "
-                           f"<a href='/abs/{pid}.html'>abstract</a></div></li>")
+                           f"<a href='{src_href}'>open</a></div></li>")
             self.write("</ul>")
         self.write("</body></html>")
 
@@ -569,7 +719,8 @@ def make_app():
         (r"/chat/([^/]+)/session", ChatSessionHandler),
         (r"/chat/([^/]+)", ChatPageHandler),
         (r"/abs/(.*)", AbsPageHandler),
-        (r"/pdf/([0-9.]+)", PDFHandler),
+        (r"/doc/([^/]+)", DocPageHandler),
+        (r"/pdf/([^/]+)", PDFHandler),
     ])
 
 def download(abs_url, abs_filename):
@@ -699,15 +850,16 @@ def is_online():
 
 
 if __name__ == "__main__":
-    print(f"arxiv_mirror v{VERSION} ({VERSION_DATE})")
+    print(f"Personal Research Platform v{VERSION} ({VERSION_DATE})")
     if is_online():
         install()
         sync_abs()
     else:
         print("Cannot reach arxiv.org, running in offline mode.")
+    docs_registry.ensure_initialized()
     app = make_app()
     app.listen(9000)
-    print("arxiv.org mirror is running: http://localhost:9000")
+    print("Personal Research Platform is running: http://localhost:9000")
     try:
         tornado.ioloop.IOLoop.current().start()
     except KeyboardInterrupt:
