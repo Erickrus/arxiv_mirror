@@ -47,6 +47,9 @@ ever leaving the tree.
 - **You own it** — self-hosted, local files, no lock-in, no per-seat subscription,
   works offline for everything already mirrored.
 
+<img src='https://github.com/Erickrus/personal_research_platform/blob/main/img/index.png?raw=true' width=800px>
+
+<img src='https://github.com/Erickrus/personal_research_platform/blob/main/img/chat.png?raw=true' width=800px>
 ---
 
 ## Capabilities
