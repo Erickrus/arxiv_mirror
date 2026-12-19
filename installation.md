@@ -2,7 +2,7 @@
 
 This project is an **arXiv mirror with an AI chat assistant**. It has three moving parts:
 
-1. **A Tornado web server** (`arxiv_mirror.py`) — mirrors arXiv abstracts + PDFs and serves the web UI on `http://localhost:9000`.
+1. **A Tornado web server** (`personal_research_platform.py`) — mirrors arXiv abstracts + PDFs and serves the web UI on `http://localhost:9000`.
 2. **An `opencode` chat backend** — one headless opencode ACP process per paper, driven by `chat/chat_manager.py` + `chat/acp_client.py`.
 3. **A headed-Chrome "agent browser"** — the `pseudo-tavily` MCP server (`mcp/pseudo_tavily/`) that does real web search / page fetching through Chrome for deep-research.
 
@@ -160,7 +160,7 @@ cp .env.example .env
 ## 6. Run the server
 
 ```bash
-python3.12 arxiv_mirror.py
+python3.12 personal_research_platform.py
 ```
 
 On startup it:
@@ -186,7 +186,7 @@ The first time you open a chat for a paper, the backend:
 - [ ] `opencode --version` and `opencode auth list` shows `deepseek`
 - [ ] `agent-browser --version`
 - [ ] Chrome signed in to Google (for search)
-- [ ] `python3.12 arxiv_mirror.py` runs without import errors
+- [ ] `python3.12 personal_research_platform.py` runs without import errors
 - [ ] http://localhost:9000 loads, and a paper chat returns an answer
 
 ---

@@ -1,4 +1,4 @@
-# Install into python3.12 (same runtime as arxiv_mirror):
+# Install into python3.12 (same runtime as personal_research_platform):
 #   python3.12 -m pip install -r requirements.txt
 #
 # Also requires the `agent-browser` CLI on PATH (brew install agent-browser)

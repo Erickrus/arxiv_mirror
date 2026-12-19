@@ -16,12 +16,19 @@ Storage (all under the mirror root):
 import glob
 import json
 import os
+import shutil
+import sys
 import threading
 
 from acp_client import ACPClient, find_free_port
 
 CHAT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(CHAT_DIR)
+
+# docs_registry lives at the project root (one level above chat/)
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+import docs_registry  # noqa: E402
 MD_DIR = os.path.join(CHAT_DIR, "md")
 IMAGES_DIR = os.path.join(CHAT_DIR, "images")
 SESSIONS_DIR = os.path.join(CHAT_DIR, "sessions")
@@ -37,18 +44,74 @@ def _latest_pdf(paper_id: str) -> str | None:
     return matches[-1] if matches else None
 
 
+def _source_pdf(paper_id: str) -> str | None:
+    """Resolve the doc's PDF path from the registry, falling back to a glob."""
+    doc = docs_registry.get_doc(paper_id)
+    src = (doc or {}).get("source")
+    if src:
+        full = os.path.join(ROOT_DIR, src)
+        if full.lower().endswith(".pdf") and os.path.exists(full):
+            return full
+    return _latest_pdf(paper_id)
+
+
+def _import_page(paper_id: str, doc: dict, md_path: str, img_dir: str) -> tuple[str, str]:
+    """Copy a MarkDownload-style page export into the chat tree.
+
+    The source markdown lives at misc/<dir>/index.md with images in
+    misc/<dir>/images/. We strip the YAML frontmatter, rewrite image links from
+    `images/...` to `../images/<id>/...`, and copy the images across."""
+    src_md = doc.get("md")
+    src_md = os.path.join(ROOT_DIR, src_md) if src_md else ""
+    if not src_md or not os.path.exists(src_md):
+        with open(md_path, "w", encoding="utf-8") as f:
+            f.write(f"# {paper_id}\n\n_No markdown found for this page._\n")
+        return md_path, img_dir
+    with open(src_md, "r", encoding="utf-8", errors="ignore") as f:
+        md = f.read()
+    if md.startswith("---"):
+        end = md.find("\n---", 3)
+        if end != -1:
+            md = md[end + 4:].lstrip("\n")
+    rel = f"../images/{paper_id}/"
+    md = md.replace("](images/", f"]({rel}")
+    src_img = doc.get("images")
+    if src_img:
+        src_img_full = os.path.join(ROOT_DIR, src_img)
+        if os.path.isdir(src_img_full):
+            for name in os.listdir(src_img_full):
+                p = os.path.join(src_img_full, name)
+                if os.path.isfile(p):
+                    shutil.copy2(p, os.path.join(img_dir, name))
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write(md)
+    return md_path, img_dir
+
+
 def ensure_markdown(paper_id: str) -> tuple[str, str]:
-    """Export the paper's latest PDF to markdown + images once. Returns (md_path, img_dir)."""
+    """Export the doc's source to markdown + images once. Returns (md_path, img_dir).
+
+    Handles all three kinds via docs_registry:
+        arxiv/pdf -> pymupdf4llm on the source PDF
+        page      -> copy the exported markdown + images into the chat tree
+    """
     md_path = os.path.join(MD_DIR, f"{paper_id}.md")
     img_dir = os.path.join(IMAGES_DIR, paper_id)
     if os.path.exists(md_path):
         return md_path, img_dir
-    pdf_path = _latest_pdf(paper_id)
     os.makedirs(MD_DIR, exist_ok=True)
     os.makedirs(img_dir, exist_ok=True)
+
+    doc = docs_registry.get_doc(paper_id)
+    kind = (doc or {}).get("kind")
+
+    if kind == "page":
+        return _import_page(paper_id, doc, md_path, img_dir)
+
+    pdf_path = _source_pdf(paper_id)
     if not pdf_path:
         with open(md_path, "w", encoding="utf-8") as f:
-            f.write(f"# {paper_id}\n\n_No PDF found for this paper in the mirror._\n")
+            f.write(f"# {paper_id}\n\n_No source found for this document._\n")
         return md_path, img_dir
     import pymupdf4llm
     md = pymupdf4llm.to_markdown(

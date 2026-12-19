@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Chat · __PAPER_ID__</title>
 <link rel="icon" href="/favicon.ico">
+<link rel="stylesheet" href="/static/vendor/chat/default.min.css">
 <style>
   :root { --fg:#1a1a1a; --dim:#6b7280; --bg:#f7f7f8; --card:#fff;
           --accent:#b31b1b; --border:#e5e7eb; --user:#f0f0f0; }
@@ -50,6 +51,8 @@
                  padding:10px; border-radius:8px; overflow-x:auto; }
   .bubble code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; }
   .bubble :not(pre) > code { background:#eef0f2; padding:1px 5px; border-radius:4px; }
+  /* highlight.js token colors only; keep our <pre> frame (no double padding/bg) */
+  .bubble pre code.hljs { background:transparent; padding:0; }
   details.thought { color:var(--dim); font-size:13px; border-left:3px solid var(--border);
              padding:4px 10px; margin:6px 0; }
   details.thought summary { cursor:pointer; color:#374151; user-select:none; }
@@ -82,7 +85,7 @@
 </head>
 <body>
 <header>
-  <a href="/abs/__PAPER_ID__.html" title="Back to abstract">&larr;</a>
+  <a href="__BACK_URL__" title="Back">&larr;</a>
   <span class="title">__PAPER_TITLE__
     <span class="sub">__PAPER_ID__</span>
   </span>
@@ -103,7 +106,7 @@
 </header>
 <div id="split">
   <div id="pdf-pane">
-    <iframe id="pdf-frame" src="/pdf/__PAPER_ID__" title="Paper PDF"></iframe>
+    <iframe id="pdf-frame" src="__SOURCE_URL__" title="Source"></iframe>
   </div>
   <div id="drag"></div>
   <div id="chat-pane">
@@ -125,6 +128,7 @@
                      startup:{typeset:false} };
 </script>
 <script src="/static/vendor/chat/tex-mml-svg.js"></script>
+<script src="/static/vendor/chat/highlight.min.js"></script>
 <script src="/static/vendor/chat/app.js?v=__ASSET_VER__"></script>
 <script src="/static/vendor/chat/tts.js?v=__ASSET_VER__"></script>
 </body>
