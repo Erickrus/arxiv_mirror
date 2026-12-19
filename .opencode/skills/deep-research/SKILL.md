@@ -1,189 +1,316 @@
 ---
 name: deep-research
-description: Deep, multi-source research that uses this project's standard data pipeline — searches and reads the web through the pseudo-tavily MCP (tavily-search + webfetch), downloads arXiv/PDF papers into pdf/ and extracts them with chat/pdf_to_md.py, reads figures on demand with chat/extract_image.py, and clones referenced code into workspace/<org>/<repo>. Composes a cited report. Use when the user wants thorough research on a topic that may span web pages, papers, and code.
+description: "Massive autonomous web research via AI-powered browsing. Use this skill when the user needs to research a topic deeply, compare information across multiple sources, gather data from many websites, or conduct comprehensive web research. Automatically searches, fetches dozens of pages in parallel, and synthesizes findings into a report where every claim carries an inline source link (web URLs, or path:line for local/repo sources). Triggers: 'research this topic', 'search for complete info about', 'deep research', 'compare X and Y', 'gather data from multiple sources', 'research about'. Far more efficient than browser automation for research — uses direct content fetching in parallel."
+compatibility: opencode
 metadata:
-  opencode/autoinvoke: false
+  author: FMA Software Labs
+  stack: web, research, ai
+  source: fmasoftwarelabs
 ---
 
-# Deep Research (arxiv_mirror edition)
+# Deep Research — Autonomous Massive Web Research
 
-Multi-source research rewired to the arxiv_mirror conventions. Instead of
-driving a browser directly, every remote and local step goes through the tools
-this project already standardizes on:
+A pipeline for conducting deep, multi-source web research. Uses the pseudo-Tavily MCP tools (`tavily-search`, `tavily-extract`, `tavily-crawl`, `tavily-map`, and `webfetch`) to search, fetch dozens of pages in parallel, and synthesize comprehensive findings.
 
-| Need | Tool (the one standard way) |
-| --- | --- |
-| Web search | `tavily-search` (pseudo-tavily MCP) |
-| Read a web page | `webfetch` (pseudo-tavily MCP) — headed Chrome, proxy-aware, captcha-pause |
-| Download an arXiv/PDF paper | `webfetch` on the PDF/abs URL → saved under `pdf/` |
-| PDF → markdown + figures | `python3.12 chat/pdf_to_md.py <pdf_path>` |
-| Read a figure/chart/equation | `python3.12 chat/extract_image.py <image_path> "<what>"` |
-| Get referenced code | `git clone <url> workspace/<org>/<repo>` |
+**No API keys needed. No accounts. Completely free.**
 
-All of these are already set up in the project. Do NOT invent a parallel path
-(no raw `requests`, no raw `agent-browser` scraping, no cloning outside
-`workspace/`). The pseudo-tavily MCP handles proxy detection, the shared headed
-Chrome session, captcha pauses, and PDF downloads for you.
+## Available Tools
 
-## When to use
+| Tool | What it does |
+|------|--------------|
+| `pseudo-tavily_tavily-search` | Real-time web search (Google-backed, headed browser). Returns Tavily-shaped results. |
+| `pseudo-tavily_webfetch` | Fetch a single URL like a human clicking a link. Resolves search-result URLs to the real landing page. |
+| `pseudo-tavily_tavily-extract` | Extract text from one or more URLs via headed Chrome DOM reading (batch). |
+| `pseudo-tavily_tavily-crawl` | BFS crawl same-domain pages and extract each page's text. |
+| `pseudo-tavily_tavily-map` | Map a site — collect same-domain URLs only (no page text). |
 
-Use this when the user asks for thorough, cited research that benefits from
-reading several sources — web pages, arXiv papers, and sometimes the actual
-code of a referenced project. For a single quick lookup, just call
-`tavily-search` or `webfetch` directly without this whole workflow.
+## How It Works
 
-## Workflow overview
+```
+User: "Search for complete info about antimatter"
 
-Six phases. Phases 1, 2, 4, 6 are reasoning (no tools). Phases 3 and 5 call the
-MCP/CLI tools above.
+Agent:
+  Step 1: tavily-search("antimatter physics")          → 10+ results
+  Step 2: Resolve each result url via webfetch (parallel, 10+ at once)
+  Step 3: Read & synthesize all content
+  Step 4: Present structured summary with sources
+```
 
-1. **Plan** — agree on 5 research goals with the user
-2. **Structure** — design the report outline
-3. **Research** — search, read pages, download+extract papers, clone code
-4. **Evaluate** — grade coverage/depth, find gaps
-5. **Refine** — follow-up searches (loop, max 3 cycles)
-6. **Compose** — write the cited report
+## Critical: Search Result URLs Are Google Links
 
-See [references/workflow.md](references/workflow.md) for the detailed per-phase
-tool calls and [references/prompts.md](references/prompts.md) for reasoning
-templates.
+`tavily-search` results do **not** expose the real destination URL. Each result's
+`url` field is an opaque Google redirect token (`/goto?url=...`). Rules:
 
-## Phase 1: Research planning
+- **Do NOT** parse, guess, or cite the `url` token directly.
+- `display_url` is the visible breadcrumb — use it only as a hint for choosing results.
+- To get the real page **and** its real URL, pass the result `url` to `webfetch`,
+  which navigates it (like a human clicking) and returns the actual landing URL.
+- Cite the **returned** `url` (the real landing URL) from `webfetch`, not the token.
 
-When the user gives a topic:
+**Two URLs — know which is which.** There is a *google-url* and a *final-url*,
+and only the final-url goes in the document:
 
-1. Generate 5 action-oriented research goals as a bulleted list.
-2. Classify each `[RESEARCH]` (gather/analyze) or `[DELIVERABLE]` (synthesize/output).
-3. Present to the user for approval or refinement.
-4. Iterate until the user says to proceed ("looks good", "run it", "go ahead").
+- **google-url** = the link that comes from search (`tavily-search` result `url`,
+  the `/goto?url=` token). The agent must **take this link as-is and follow it** —
+  never try to guess or reconstruct the destination from it.
+- **final-url** = the real URL, available **only after the page is accessed**:
+  it is whatever `webfetch` lands on *after the redirect*, returned as the `url`
+  field (`requested_url` is the google-url it came from; `redirected` is true when
+  they differ). **This final-url is what you put in the final document.**
 
-Do NOT start researching until the user approves the plan.
+```
+# Correct flow
+search = tavily-search("topic")
+# for each result r in search.results:
+page = webfetch(r.url)      # r.url = google-url (the token the agent just follows)
+                            # page.url = final-url, the REAL landing URL after redirect
+                            # → CITE page.url in the document, never r.url
+```
 
-## Phase 2: Report structure
+## Citations Are Mandatory (read this first)
 
-Design a markdown outline of 4-6 sections covering the topic without overlap,
-flowing from context → analysis → conclusions. Present briefly, then proceed.
-No separate "References" section — citations are inline.
+A research report with no links is a failure, no matter how well written. Every
+factual claim must be traceable to the exact source it came from. This is the
+single most important rule in this skill.
 
-## Phase 3: Research
+**Hard rules:**
 
-For each `[RESEARCH]` goal, generate 4-5 specific queries (multiple angles,
-date qualifiers for recent topics). Then, per query:
+1. **Every claim carries its source inline.** End each paragraph — and each
+   individual sentence that states a distinct fact, statistic, quote, or date —
+   with one or more inline source links. A paragraph with no citation is not
+   allowed unless it is your own transitional/summary prose.
+2. **Use real URLs only.** Cite the landing `url` returned by `webfetch`, never
+   the `/goto?url=` search token and never a `display_url` breadcrumb guess.
+3. **Multiple sources are encouraged.** When several pages support the same
+   claim, cite all of them — corroboration is a feature. List them
+   comma-separated.
+4. **Local / repo sources use `path:line`.** Anything from the local filesystem
+   or a code repo (GitHub, project files) is cited as `filename:line_no`
+   (e.g. `src/server.py:152`), optionally linked to the file/permalink. Never
+   cite a local fact without the line reference.
+5. **Unanchored sources become footnotes.** A source you consulted that backs
+   the report generally but not one specific paragraph goes in a numbered
+   **Footnotes** section at the end — it is never silently dropped.
 
-### Search (pseudo-tavily MCP)
+**Inline citation format** — a markdown link per source, angle-bracketed URL so
+URLs with parens/spaces stay intact; comma-separate multiple:
 
-Call the `tavily-search` tool with the query (set `max_results` ~8,
-`search_depth` "advanced" for hard topics). It returns Tavily-shaped results
-with `title`, `url`, `content` (snippet), and a rank `score`.
+```
+Antimatter was first predicted by Dirac in 1928 ([Nature](<https://www.nature.com/articles/...>), [CERN](<https://home.cern/science/physics/antimatter>)).
+Modern traps hold antihydrogen for over 1000 s ([CERN ALPHA](<https://home.cern/...>)).
+```
 
-Pick the 3-5 best organic results — diverse domains, relevant, recent. Skip
-video/social/shopping junk.
+For a local/repo fact:
 
-### Read a page (pseudo-tavily MCP)
+```
+The browser lock defaults to a 240s busy timeout ([`browser.py:153`](<https://github.com/org/repo/blob/main/mcp/pseudo_tavily/browser.py#L153>)).
+```
 
-Call `webfetch` with the result `url` to get the rendered page text. `webfetch`
-runs the project's shared headed Chrome, routes through the local proxy when
-present, and **pauses for you if a captcha/login appears** — when it returns
-`status: "challenge"`, relay its message to the user, wait for them to solve it
-in the open window, then call `webfetch` again for the same URL.
+**Footnotes format** (end of report, for sources not tied to one paragraph):
 
-### Papers (arXiv / PDF) — download, then extract with the tool
+```
+### Footnotes
+[^1]: [Title](<url>) — what this source contributed overall.
+[^2]: [Title](<url>) — background/context source.
+```
 
-When a source is an arXiv link or a `.pdf` URL, `webfetch` does NOT scrape it in
-the browser. It downloads the file into `pdf/` (reusing the mirror if the paper
-is already there) and returns `kind: "pdf"`, `saved_path`, and `from_cache`,
-with empty `content`. Extraction is a separate, deliberate tool step:
+If you cannot find a source for a claim, say so explicitly ("no source found")
+rather than presenting it as established fact. Unsupported claims are flagged,
+never hidden.
+
+## Research Workflow
+
+Run autonomously end-to-end: search, fetch, synthesize, and present without
+stopping for approval. Do **not** ask the user to confirm a plan before starting
+— begin searching immediately. Only pause if the query itself is ambiguous and
+you genuinely cannot infer what to research.
+
+### Step 1: Understand the Scope
+
+Determine:
+- **Topic** — what to research
+- **Depth** — overview vs deep dive vs comparison
+- **Sources needed** — general web, academic, news, documentation
+- **Output format** — summary, comparison table, structured report
+
+### Step 2: Search for Sources
+
+Use `pseudo-tavily_tavily-search` to find relevant pages. Always search multiple
+queries for comprehensive coverage:
 
 ```bash
-# webfetch already saved the PDF to pdf/<id>.pdf and returned saved_path.
-python3.12 chat/pdf_to_md.py "pdf/<id>.pdf"
-# prints: markdown: <path>.md   images: <dir>
+# Primary search — cast a wide net
+tavily-search("topic")
+tavily-search("topic research paper")
+tavily-search("topic latest 2025 2026")
+tavily-search("topic comparison alternatives")
+tavily-search("topic tutorial guide")
+
+# Collect ALL returned results across searches
 ```
 
-Read the generated markdown for the paper's text. Only convert a paper when a
-goal actually needs its contents — don't batch or pre-convert.
+**Notes:**
+- `include_answer` is always null (no LLM summary) — do your own synthesis.
+- `score` is a rank-based heuristic, not a relevance guarantee.
+- Filter by `display_url` (prefer Wikipedia, .edu, .gov, official docs, reputable sites).
 
-### Figures — read on demand with the image tool
+### Step 3: Fetch Pages in Parallel
 
-You cannot see images directly. When a question needs what a specific figure,
-chart, or equation-image shows, run the vision tool on that one image:
+Resolve and fetch every result URL with `pseudo-tavily_webfetch`. **Fetch at least
+10-20 pages in parallel** for proper deep research:
 
 ```bash
-python3.12 chat/extract_image.py "<image_path_from_pdf_to_md>" "<what to extract>"
+# Launch all fetches in parallel — do NOT wait for each one
+webfetch(search_result_1.url)
+webfetch(search_result_2.url)
+webfetch(search_result_3.url)
+...
+webfetch(search_result_N.url)
 ```
 
-Craft the prompt for exactly what's needed ("transcribe axis labels and values",
-"describe how the architecture blocks connect", "read the equation verbatim").
-This call is slow and costs money — use it only for figures a question depends
-on, never speculatively. Fold the result into your notes (LaTeX for math,
-markdown tables for tabular data).
+**Rules:**
+- Fetch ALL promising URLs, not just a few.
+- Prioritize: Wikipedia, academic sources, official docs, reputable blogs.
+- Skip obvious low-value pages (forums, spam) by inspecting `display_url`.
+- Watch the `redirected` flag — a true value may mean a dead link bounced to a homepage. Pick another source instead.
+- If a result is a `challenge` (robot/captcha), skip it and try another source.
 
-### Code — clone on demand into workspace/
+**Batch extraction alternative:** when you already have concrete URLs (not search
+tokens), use `pseudo-tavily_tavily-extract` with an array of URLs to pull many pages
+in a single call.
 
-When a goal requires inspecting a referenced project's actual code (not just
-citing it), clone it into `workspace/<org>/<repo>`, mirroring the repo URL:
+**Site crawling:** to go deep on one authoritative domain, use
+`pseudo-tavily_tavily-crawl` (BFS same-domain, returns page text) or
+`pseudo-tavily_tavily-map` (collect URLs only, then fetch the interesting ones).
+
+### Step 4: Analyze & Synthesize
+
+After receiving all content:
+
+1. **Keep a claim→source map.** For every fact, statistic, quote, or date you
+   intend to use, record the exact landing `url` (or `path:line` for local
+   sources) it came from. You will attach these inline in Step 5, so do not lose
+   them — a claim whose source you cannot name must be dropped or flagged.
+2. **Identify key themes** across sources.
+3. **Note contradictions** — different sources may disagree; cite each side.
+4. **Find unique insights** — each source adds value.
+5. **Structure the answer** (every factual line carries its inline citation):
+   - Executive summary (2-3 sentences, still cited)
+   - Detailed findings with inline source links
+   - Key statistics / data points (each with its source)
+   - Different perspectives
+   - Conclusion
+
+### Step 5: Present Results
+
+Format the response with:
+
+Every paragraph ends with its inline source(s); individual fact-bearing
+sentences get their own. Multiple sources are comma-separated. Local/repo facts
+use `path:line`. Sources not tied to a specific paragraph go in Footnotes.
+
+```
+## 📋 Research: [Topic]
+
+**Summary:** [2-3 sentence overview, each factual sentence cited] ([Source A](<url>)).
+
+### Key Findings
+1. **[Finding 1]** — [detail] ([Source A](<url>), [Source B](<url>)).
+2. **[Finding 2]** — [detail] ([Source C](<url>)).
+...
+
+### Detailed Analysis
+[Paragraph of synthesis. Each distinct claim carries its source inline, and the
+paragraph ends with the source(s) it draws on] ([Source A](<url>), [Source D](<url>)).
+
+[Next paragraph ... ] ([Source E](<url>)). A local/repo detail is cited by line
+([`browser.py:153`](<url#L153>)).
+
+### Further Questions
+- [Aspect not fully covered]
+- [Related topic worth exploring]
+
+### Footnotes
+[^1]: [Title](<url>) — source consulted that supports the report broadly but not one specific paragraph.
+[^2]: [Title](<url>) — background/context.
+```
+
+Note: the old flat "Sources" list is replaced by inline citations plus
+Footnotes. Do not produce a report that only lists sources at the bottom — the
+links must sit next to the claims they support.
+
+## Research Templates
+
+### Template: Comparison Research
 
 ```bash
-# https://github.com/huggingface/trl.git  ->  workspace/huggingface/trl
-git clone --depth 1 https://github.com/huggingface/trl.git workspace/huggingface/trl
+# User: "Compare X and Y"
+tavily-search("X vs Y comparison")
+tavily-search("X features pricing")
+tavily-search("Y features pricing")
+tavily-search("X review")
+tavily-search("Y review")
+
+# Resolve + fetch all results in parallel via webfetch
+# Present as comparison table:
+# | Feature | X | Y |
+# | Pricing | $ | $ |
+# | Pros | ... | ... |
+# | Cons | ... | ... |
 ```
 
-Then read files locally with the normal file tools. Never clone outside
-`workspace/`, and only clone when the code genuinely needs inspecting — cite the
-URL alone if reading the source isn't required.
+### Template: Deep Technical Research
 
-### Track every source
-
-Keep a running registry as you go:
-
-```
-src-1:
-  title: "..."
-  url: https://...            # for papers use the arXiv abs URL; for code the repo URL
-  kind: web | paper | code
-  local: pdf/<id>.pdf.md | workspace/<org>/<repo> | (none)
-  key_claims:
-    - "..."
+```bash
+# User: "How does technology X work?"
+tavily-search("X explained")
+tavily-search("X architecture")
+tavily-search("X tutorial")
+tavily-search("X whitepaper")
+tavily-search("X vs alternatives")
 ```
 
-## Phase 4: Evaluation
+### Template: Market / Competitive Research
 
-After all searches, grade the findings:
-
-- **Coverage** — each goal has findings from 2+ sources
-- **Depth** — substantive, not surface-level
-- **Diversity** — 3+ distinct domains per goal
-- **Recency** — sources recent enough for the topic
-- **Contradictions** — conflicts noted
-
-Grade "pass" or "fail". On "fail", generate 5-7 follow-up queries targeting the
-specific gaps.
-
-## Phase 5: Refinement (max 3 cycles)
-
-If evaluation fails, run the follow-up queries through the SAME tools
-(`tavily-search` → `webfetch`, plus PDF/image/clone as needed). Visit new URLs,
-add new sources to the registry, then re-evaluate. Stop when grade = "pass" or
-after 3 cycles.
-
-## Phase 6: Composition
-
-Write the report to the Phase 2 outline. Cite every factual claim inline:
-
-```markdown
-The method cut error 40% [Paper Title](https://arxiv.org/abs/1234.56789).
+```bash
+# User: "Analyze the market for X"
+tavily-search("X market size 2025")
+tavily-search("X competitors")
+tavily-search("X trends")
+tavily-search("X funding")
+tavily-search("X review")
 ```
 
-For papers cite the arXiv abs URL; for code cite the repo URL. No separate
-references section. Output to the user, or write to a file if they asked.
+## Tips for Maximum Results
 
-## Notes on the standard pipeline
+1. **Cite everything inline** — every paragraph/fact links its source; this is mandatory, see the Citations section
+2. **Search multiple queries** — different angles yield different sources
+3. **Resolve + fetch everything in parallel** — batch `webfetch` calls, do not wait for each
+4. **Prioritize quality sources** — Wikipedia, official docs, .edu, .gov, reputable tech sites (choose via `display_url`, but cite the real `webfetch` url)
+5. **Always resolve search tokens** — cite the real URL from `webfetch`, never the `/goto?url=` token
+6. **Corroborate** — when multiple pages back a claim, cite them all (comma-separated)
+7. **Note failed fetches** — `redirected: true` or `challenge` means pick another source
+8. **10+ pages minimum** — for truly deep research, aim for 20-30+ pages
+9. **Use `crawl`/`map`** for a single authoritative domain; `extract` for known URL lists
 
-- One Chrome window / profile is shared across `webfetch` and the `tavily-*`
-  tools — searches reuse the open Google page, so consecutive searches are fast.
-- Proxy at `127.0.0.1:7890` is auto-detected (cached); nothing to configure.
-- PDFs always land in `pdf/`; extraction is always `chat/pdf_to_md.py`; figures
-  always `chat/extract_image.py`; code always `workspace/<org>/<repo>`. Keeping
-  to these means the data is where the rest of the project expects it.
-- There is no explicit "close the browser" step — the session is persistent and
-  reused by design. Leave it open.
+## How This Beats Firecrawl
+
+| Feature | Firecrawl | This Skill |
+|---------|-----------|------------|
+| API Key Required | ✅ Yes | ❌ **No** |
+| Cost | Free tier (500K credits) | **Free unlimited** |
+| Search | ✅ Built-in | ✅ via `tavily-search` |
+| Markdown output | ✅ | ✅ via `webfetch` / `extract` |
+| Parallel fetching | ✅ | ✅ (agent can batch) |
+| Site crawl | ✅ | ✅ via `tavily-crawl` / `tavily-map` |
+| AI synthesis | Separate API | ✅ **Built into agent** |
+| Customizable | Limited | ✅ **Full control** |
+| Open source | AGPL | ✅ **MIT** |
+
+## Limitations
+
+- Search results come back as Google redirect tokens — you must resolve each one via `webfetch` to get the real URL and page.
+- `webfetch` fetches one URL at a time per tool call (but the agent can parallelize).
+- `tavily-search` has no built-in LLM answer (`include_answer` is always null) — synthesis is the agent's job.
+- Some sites block automated fetching (JavaScript-heavy SPAs, captcha challenges).
+- A headless-browser/chrome session underlies all tools; it must be running and reachable.
